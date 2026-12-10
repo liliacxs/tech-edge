@@ -10,8 +10,10 @@ Requires [uv](https://docs.astral.sh/uv/). uv installs Python 3.15 automatically
 
 ```sh
 uv sync
-uv run fastapi dev        # http://127.0.0.1:8000/docs
+uv run fastapi dev src/tech_edge/main.py --reload-dir src   # http://127.0.0.1:8000/docs
 ```
+
+Pass the file path and `--reload-dir src` rather than running a bare `fastapi dev`. If the project sits in an iCloud-synced folder, macOS marks files inside `.venv` as hidden. Python then skips the editable-install `.pth` file and cannot import `tech_edge`. The flag changes also make the file watcher reload the server non-stop. Passing the path puts `src` on the import path directly, and `--reload-dir src` watches only the source code. Moving the project out of iCloud fixes the problem at its root.
 
 ## Checks
 
