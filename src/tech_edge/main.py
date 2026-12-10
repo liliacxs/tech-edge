@@ -1,12 +1,62 @@
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import httpx
 from fastapi import FastAPI
 
 from tech_edge.api.v1.router import api_router
-from tech_edge.config import get_settings
+from tech_edge.config import Settings, get_settings
+from tech_edge.processing.analyser import StdoutPreviewAnalyser
+from tech_edge.processing.fetcher import Fetcher
+from tech_edge.processing.processor import BatchProcessor
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
+
+
+def build_http_client(settings: Settings) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(
+            settings.read_timeout_seconds, connect=settings.connect_timeout_seconds
+        ),
+        follow_redirects=True,
+        max_redirects=settings.max_redirects,
+        limits=httpx.Limits(max_connections=settings.max_concurrent_fetches),
+        headers={
+            "User-Agent": settings.user_agent,
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        },
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    async with build_http_client(settings) as client:
+        fetcher = Fetcher(
+            client,
+            max_concurrency=settings.max_concurrent_fetches,
+            max_per_host=settings.max_concurrent_fetches_per_host,
+            total_timeout=settings.total_fetch_timeout_seconds,
+            max_bytes=settings.max_response_bytes,
+        )
+        processor = BatchProcessor(
+            fetcher,
+            StdoutPreviewAnalyser(),
+            max_attempts=settings.max_fetch_attempts,
+            retry_base_delay=settings.retry_base_delay_seconds,
+            retry_max_delay=settings.retry_max_delay_seconds,
+            max_text_chars=settings.max_extracted_chars,
+        )
+        app.state.processor = processor
+        yield
+        # Let running batches finish before the HTTP client closes.
+        await processor.aclose(settings.shutdown_grace_seconds)
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title=settings.app_name, version="0.1.0")
+    app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
     app.include_router(api_router, prefix="/api/v1")
     return app
 

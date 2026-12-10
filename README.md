@@ -2,7 +2,32 @@
 
 Asynchronous service that accepts batches of article URLs, extracts and analyses each article with an LLM, and stores the results.
 
-Status: skeleton. `POST /api/v1/batches` validates input and returns `202 Accepted`, but nothing is persisted or processed yet.
+Status: early MVP. `POST /api/v1/batches` validates input, returns `202 Accepted` and processes the URLs in the background. Nothing is saved to a database yet, and the LLM step only prints a preview.
+
+## Processing pipeline
+
+Each URL runs through its own pipeline, so one failure never affects the rest of the batch.
+
+1. **Fetch** the page with httpx. A global limit and a per-host limit bound concurrency. Each attempt has connect, read and overall timeouts, and the response size is capped.
+2. **Extract** the title, article text, canonical URL and publication date with [trafilatura](https://trafilatura.readthedocs.io/). Navigation, ads, comments and tables are dropped. Text is cut to a maximum length before analysis.
+3. **Analyse.** For now this prints the title and first 100 words to stdout.
+4. **Persist.** Not built yet.
+
+Timeouts, connection errors, `408`, `425`, `429` and `5xx` responses are retried up to 3 attempts in total. Retries use exponential backoff with jitter and honour `Retry-After`. Other failures are recorded at once with an error code:
+
+| Code | Meaning |
+|---|---|
+| `fetch_transient` | Still failing after all retries. |
+| `fetch_failed` | Permanent HTTP error such as `404`, or too many redirects. |
+| `access_denied` | `401`, `402`, `403` or `451`, usually a login wall or paywall. |
+| `unsupported_content_type` | Not an HTML page, for example a PDF. |
+| `response_too_large` | Body larger than the size limit. |
+| `extraction_failed` | No readable article found, or too little text. |
+| `internal_error` | Unexpected bug, logged with a traceback. |
+
+All limits are set through environment variables or a `.env` file, named after the settings in capitals, such as `MAX_FETCH_ATTEMPTS`. See `src/tech_edge/config.py`.
+
+Jobs run as tasks inside the API process. On shutdown, running batches get a short grace period before being cancelled, and a crash or restart loses in-flight work. A database-backed job queue will fix that.
 
 ## Setup
 
