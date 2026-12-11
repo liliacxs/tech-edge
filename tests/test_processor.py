@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -5,6 +6,7 @@ import pytest
 from tech_edge.analysis.models import ArticleAnalysis
 from tech_edge.domain import Article, ArticleStatus, Batch
 from tech_edge.processing.errors import AccessDeniedError, AnalysisError, TransientFetchError
+from tech_edge.processing.extraction_pool import ExtractionPool
 from tech_edge.processing.extractor import ExtractedArticle
 from tech_edge.processing.fetcher import FetchedPage
 from tech_edge.processing.processor import BatchProcessor
@@ -52,7 +54,10 @@ async def no_sleep(_: float) -> None:
 
 
 async def setup(
-    script: dict[str, list[Exception | bytes]], analyser: FakeAnalyser | None = None
+    script: dict[str, list[Exception | bytes]],
+    analyser: FakeAnalyser | None = None,
+    *,
+    max_concurrent_analyses: int = 4,
 ) -> tuple[BatchProcessor, InMemoryRepository, FakeFetcher, dict[str, str]]:
     repository = InMemoryRepository()
     now = datetime.now(UTC)
@@ -68,6 +73,8 @@ async def setup(
         fetcher,
         analyser or FakeAnalyser(),
         repository,
+        ExtractionPool("thread", 2),
+        max_concurrent_analyses=max_concurrent_analyses,
         max_attempts=3,
         retry_base_delay=1,
         retry_max_delay=10,
@@ -153,3 +160,30 @@ async def test_unexpected_errors_are_contained() -> None:
     assert broken.error.code == "internal_error"
     healthy = await repository.get_article(ids["https://b.com/y"])
     assert healthy is not None and healthy.status is ArticleStatus.COMPLETED
+
+
+class SlowAnalyser(FakeAnalyser):
+    """Records the most analyses it ever saw running at once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.running = 0
+        self.peak = 0
+
+    async def analyse(self, article: ExtractedArticle) -> ArticleAnalysis:
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        await asyncio.sleep(0.02)
+        self.running -= 1
+        return await super().analyse(article)
+
+
+async def test_analysis_concurrency_is_bounded() -> None:
+    analyser = SlowAnalyser()
+    script: dict[str, list[Exception | bytes]] = {
+        f"https://site{i}.com/a": [ARTICLE_HTML] for i in range(8)
+    }
+    processor, repository, _, ids = await setup(script, analyser, max_concurrent_analyses=2)
+    await processor.process_articles(list(ids.values()))
+    assert analyser.peak == 2
+    assert (await repository.get_progress("batch_1")).status == "completed"

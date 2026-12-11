@@ -6,7 +6,7 @@ from typing import Protocol
 from tech_edge.analysis.base import ArticleAnalyser
 from tech_edge.domain import ArticleStatus, JobError
 from tech_edge.processing.errors import ProcessingError
-from tech_edge.processing.extractor import extract_article
+from tech_edge.processing.extraction_pool import ExtractionPool
 from tech_edge.processing.fetcher import FetchedPage
 from tech_edge.processing.retry import Sleep, retry_async
 from tech_edge.storage.repository import Repository
@@ -22,8 +22,10 @@ class BatchProcessor:
     """Runs articles through the pipeline in the background, each one independently.
 
     Pipeline per article: fetch (with retries), extract, save content, analyse, save
-    analysis. Tasks live in this process, so a restart loses in-flight work until a
-    durable job queue replaces this runner.
+    analysis. Each stage has its own concurrency limit: fetching is bounded inside the
+    fetcher, extraction by the worker pool's size, and analysis by a semaphore so an
+    LLM provider's rate limits are respected. Tasks live in this process, so a restart
+    loses in-flight work until a durable job queue replaces this runner.
     """
 
     def __init__(
@@ -31,7 +33,9 @@ class BatchProcessor:
         fetcher: PageFetcher,
         analyser: ArticleAnalyser,
         repository: Repository,
+        extraction: ExtractionPool,
         *,
+        max_concurrent_analyses: int,
         max_attempts: int,
         retry_base_delay: float,
         retry_max_delay: float,
@@ -41,6 +45,8 @@ class BatchProcessor:
         self._fetcher = fetcher
         self._analyser = analyser
         self._repository = repository
+        self._extraction = extraction
+        self._analysis_slots = asyncio.Semaphore(max_concurrent_analyses)
         self._max_attempts = max_attempts
         self._retry_base_delay = retry_base_delay
         self._retry_max_delay = retry_max_delay
@@ -72,11 +78,12 @@ class BatchProcessor:
                 sleep=self._sleep,
                 label=f"fetch {article.url}",
             )
-            content = await asyncio.to_thread(
-                extract_article, page.content, page.final_url, max_chars=self._max_text_chars
+            content = await self._extraction.extract(
+                page.content, page.final_url, max_chars=self._max_text_chars
             )
             await self._repository.save_content(article_id, content)
-            analysis = await self._analyser.analyse(content)
+            async with self._analysis_slots:
+                analysis = await self._analyser.analyse(content)
             await self._repository.complete(article_id, analysis)
             return ArticleStatus.COMPLETED
         except ProcessingError as exc:

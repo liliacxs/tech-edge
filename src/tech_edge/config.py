@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """Application settings, read from environment variables or a .env file."""
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", env_ignore_empty=True, extra="ignore")
 
     app_name: str = "Tech Edge"
     user_agent: str = "TechEdgeBot/0.1"
@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     max_response_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
     max_extracted_chars: int = Field(default=20_000, gt=0)
 
+    # Extraction runs in a worker pool. "auto" uses processes on a normal Python build
+    # and threads on a free-threaded one. Workers default to the number of CPUs.
+    extraction_executor: Literal["auto", "process", "thread"] = "auto"
+    extraction_workers: int | None = Field(default=None, gt=0)
+
     # Analysis. "mock" needs no credentials. "llm" uses the adapter named by
     # LLM_PROVIDER, which reads LLM_API_KEY and LLM_MODEL.
     analyser: Literal["mock", "llm"] = "mock"
@@ -41,6 +46,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
     llm_max_attempts: int = Field(default=3, gt=0)
     llm_max_repair_attempts: int = Field(default=1, ge=0)
+    max_concurrent_analyses: int = Field(default=4, gt=0)
 
     # How long shutdown waits for in-flight batches before cancelling them.
     shutdown_grace_seconds: float = Field(default=10.0, ge=0)

@@ -8,11 +8,13 @@ from fastapi import FastAPI
 from tech_edge.analysis.factory import build_analyser
 from tech_edge.api.v1.router import api_router
 from tech_edge.config import Settings, get_settings
+from tech_edge.processing.extraction_pool import ExtractionPool
 from tech_edge.processing.fetcher import Fetcher
 from tech_edge.processing.processor import BatchProcessor
 from tech_edge.storage.memory import InMemoryRepository
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
 
 
 def build_http_client(settings: Settings) -> httpx.AsyncClient:
@@ -36,28 +38,35 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     analyser = build_analyser(settings)  # fails fast on a misconfigured provider
     # TODO: replace with the database-backed repository.
     repository = InMemoryRepository()
-    async with build_http_client(settings) as client:
-        fetcher = Fetcher(
-            client,
-            max_concurrency=settings.max_concurrent_fetches,
-            max_per_host=settings.max_concurrent_fetches_per_host,
-            total_timeout=settings.total_fetch_timeout_seconds,
-            max_bytes=settings.max_response_bytes,
-        )
-        processor = BatchProcessor(
-            fetcher,
-            analyser,
-            repository,
-            max_attempts=settings.max_fetch_attempts,
-            retry_base_delay=settings.retry_base_delay_seconds,
-            retry_max_delay=settings.retry_max_delay_seconds,
-            max_text_chars=settings.max_extracted_chars,
-        )
-        app.state.repository = repository
-        app.state.processor = processor
-        yield
-        # Let running batches finish before the HTTP client closes.
-        await processor.aclose(settings.shutdown_grace_seconds)
+    extraction = ExtractionPool(settings.extraction_executor, settings.extraction_workers)
+    logger.info("extraction pool: %d %s workers", extraction.workers, extraction.kind)
+    try:
+        async with build_http_client(settings) as client:
+            fetcher = Fetcher(
+                client,
+                max_concurrency=settings.max_concurrent_fetches,
+                max_per_host=settings.max_concurrent_fetches_per_host,
+                total_timeout=settings.total_fetch_timeout_seconds,
+                max_bytes=settings.max_response_bytes,
+            )
+            processor = BatchProcessor(
+                fetcher,
+                analyser,
+                repository,
+                extraction,
+                max_concurrent_analyses=settings.max_concurrent_analyses,
+                max_attempts=settings.max_fetch_attempts,
+                retry_base_delay=settings.retry_base_delay_seconds,
+                retry_max_delay=settings.retry_max_delay_seconds,
+                max_text_chars=settings.max_extracted_chars,
+            )
+            app.state.repository = repository
+            app.state.processor = processor
+            yield
+            # Let running batches finish before the HTTP client closes.
+            await processor.aclose(settings.shutdown_grace_seconds)
+    finally:
+        extraction.shutdown()
 
 
 def create_app() -> FastAPI:
