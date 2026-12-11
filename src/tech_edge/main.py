@@ -12,6 +12,8 @@ from tech_edge.processing.extraction_pool import ExtractionPool
 from tech_edge.processing.fetcher import Fetcher
 from tech_edge.processing.processor import BatchProcessor
 from tech_edge.storage.memory import InMemoryRepository
+from tech_edge.storage.postgres import PostgresRepository, create_engine
+from tech_edge.storage.repository import Repository
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -36,8 +38,16 @@ def build_http_client(settings: Settings) -> httpx.AsyncClient:
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     analyser = build_analyser(settings)  # fails fast on a misconfigured provider
-    # TODO: replace with the database-backed repository.
-    repository = InMemoryRepository()
+    engine = None
+    repository: Repository
+    if settings.database_url:
+        engine = create_engine(
+            settings.database_url.get_secret_value(), pool_size=settings.database_pool_size
+        )
+        repository = PostgresRepository(engine)
+    else:
+        logger.warning("DATABASE_URL is not set: storing data in memory; a restart loses it")
+        repository = InMemoryRepository()
     extraction = ExtractionPool(settings.extraction_executor, settings.extraction_workers)
     logger.info("extraction pool: %d %s workers", extraction.workers, extraction.kind)
     try:
@@ -60,13 +70,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 retry_max_delay=settings.retry_max_delay_seconds,
                 max_text_chars=settings.max_extracted_chars,
             )
+            # Also checks at startup that the database is reachable and migrated.
+            resumed = await processor.resume_unfinished()
+            if resumed:
+                logger.info("resumed %d unfinished articles from the last run", resumed)
             app.state.repository = repository
             app.state.processor = processor
             yield
-            # Let running batches finish before the HTTP client closes.
+            # Let running batches finish before the HTTP client closes. Anything still
+            # running is cancelled, stays "processing" and is resumed on the next start.
             await processor.aclose(settings.shutdown_grace_seconds)
     finally:
         extraction.shutdown()
+        if engine is not None:
+            await engine.dispose()
 
 
 def create_app() -> FastAPI:

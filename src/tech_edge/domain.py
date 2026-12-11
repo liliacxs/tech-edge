@@ -1,9 +1,15 @@
 """Core records and status rules, independent of the API and of storage."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from uuid import UUID
+
+# Longest URL the API accepts. Canonical URLs found in pages are dropped beyond this,
+# which also keeps them well inside a database index entry's size limit.
+MAX_URL_LENGTH = 2083
 
 
 class ArticleStatus(StrEnum):
@@ -14,6 +20,7 @@ class ArticleStatus(StrEnum):
 
 
 TERMINAL_STATUSES = frozenset({ArticleStatus.COMPLETED, ArticleStatus.FAILED})
+UNFINISHED_STATUSES = frozenset({ArticleStatus.PENDING, ArticleStatus.PROCESSING})
 
 
 class BatchStatus(StrEnum):
@@ -24,6 +31,11 @@ class BatchStatus(StrEnum):
     FAILED = "failed"
 
 
+FINISHED_BATCH_STATUSES = frozenset(
+    {BatchStatus.COMPLETED, BatchStatus.COMPLETED_WITH_ERRORS, BatchStatus.FAILED}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class JobError:
     code: str
@@ -31,34 +43,38 @@ class JobError:
 
 
 @dataclass(slots=True)
-class Attempt:
-    """One run of the pipeline for an article. Retries add attempts; none are deleted."""
-
-    number: int
-    started_at: datetime
-    status: ArticleStatus = ArticleStatus.PROCESSING
-    finished_at: datetime | None = None
-    error: JobError | None = None
-
-
-@dataclass(slots=True)
 class Article:
-    """One URL in a batch: the unit of work. Content and analysis are stored separately."""
+    """One URL in a batch: the unit of work. Extracted text and analysis are loaded separately."""
 
-    id: str
-    batch_id: str
+    id: UUID
+    batch_id: UUID
     url: str
     created_at: datetime
+    updated_at: datetime
     status: ArticleStatus = ArticleStatus.PENDING
+    attempts: int = 0  # every run of the pipeline counts; retries never reset it
+    title: str | None = None
+    canonical_url: str | None = None
     error: JobError | None = None
-    attempts: list[Attempt] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class Batch:
-    id: str
+    id: UUID
     created_at: datetime
-    article_ids: list[str]
+    total_urls: int
+    status: BatchStatus = BatchStatus.PENDING
+    completed_at: datetime | None = None
+
+
+def new_batch(urls: Sequence[str], now: datetime) -> tuple[Batch, list[Article]]:
+    """A pending batch and its articles. UUIDv7 ids sort in creation order."""
+    batch = Batch(id=uuid.uuid7(), created_at=now, total_urls=len(urls))
+    articles = [
+        Article(id=uuid.uuid7(), batch_id=batch.id, url=url, created_at=now, updated_at=now)
+        for url in urls
+    ]
+    return batch, articles
 
 
 def derive_batch_status(counts: Mapping[ArticleStatus, int]) -> BatchStatus:
@@ -76,25 +92,16 @@ def derive_batch_status(counts: Mapping[ArticleStatus, int]) -> BatchStatus:
     return BatchStatus.PROCESSING
 
 
-@dataclass(frozen=True, slots=True)
-class BatchProgress:
-    counts: Mapping[ArticleStatus, int]
-    last_finished_at: datetime | None
+def next_batch_state(
+    batch: Batch, counts: Mapping[ArticleStatus, int], now: datetime
+) -> tuple[BatchStatus, datetime | None]:
+    """The batch's status and completion time after one of its articles changed.
 
-    @property
-    def total(self) -> int:
-        return sum(self.counts.values())
-
-    @property
-    def status(self) -> BatchStatus:
-        return derive_batch_status(self.counts)
-
-    @property
-    def completed_at(self) -> datetime | None:
-        """When the last article finished, once every article has finished."""
-        finished = self.status in {
-            BatchStatus.COMPLETED,
-            BatchStatus.COMPLETED_WITH_ERRORS,
-            BatchStatus.FAILED,
-        }
-        return self.last_finished_at if finished else None
+    completed_at is set when the batch first finishes and cleared if a retry reopens it.
+    """
+    status = derive_batch_status(counts)
+    if status not in FINISHED_BATCH_STATUSES:
+        return status, None
+    if batch.status in FINISHED_BATCH_STATUSES and batch.completed_at is not None:
+        return status, batch.completed_at
+    return status, now

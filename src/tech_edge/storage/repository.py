@@ -1,7 +1,8 @@
 from typing import Protocol
+from uuid import UUID
 
 from tech_edge.analysis.models import ArticleAnalysis
-from tech_edge.domain import Article, ArticleStatus, Batch, BatchProgress, JobError
+from tech_edge.domain import Article, ArticleStatus, Batch, JobError
 from tech_edge.processing.extractor import ExtractedArticle
 
 
@@ -16,44 +17,52 @@ class ArticleNotRetryableError(Exception):
 
 
 class Repository(Protocol):
-    """Persistence for batches, articles, extracted content and analyses.
+    """Persistence for batches, articles and analyses.
 
-    Content and analyses are kept apart from article records (separate tables in a
-    database). Methods are async so a database implementation can drop in unchanged.
+    Every method that changes an article's status also brings its batch's stored
+    status up to date in the same transaction.
     """
 
     async def create_batch(self, batch: Batch, articles: list[Article]) -> None: ...
 
-    async def get_batch(self, batch_id: str) -> Batch | None: ...
+    async def get_batch(self, batch_id: UUID) -> Batch | None: ...
 
-    async def get_progress(self, batch_id: str) -> BatchProgress: ...
+    async def count_by_status(self, batch_id: UUID) -> dict[ArticleStatus, int]:
+        """Article counts for every status, zeros included."""
+        ...
 
     async def list_articles(
-        self, batch_id: str, *, status: ArticleStatus | None, limit: int, offset: int
-    ) -> tuple[list[Article], int]: ...
-
-    async def get_article(self, article_id: str) -> Article | None: ...
-
-    async def get_contents(self, article_ids: list[str]) -> dict[str, ExtractedArticle]: ...
-
-    async def get_analyses(self, article_ids: list[str]) -> dict[str, ArticleAnalysis]: ...
-
-    async def start_attempt(self, article_id: str) -> Article:
-        """Mark the article processing and open a new attempt."""
+        self, batch_id: UUID, *, status: ArticleStatus | None, limit: int, offset: int
+    ) -> tuple[list[Article], int]:
+        """One page of a batch's articles in submission order, and the total matching."""
         ...
 
-    async def save_content(self, article_id: str, content: ExtractedArticle) -> None: ...
+    async def get_article(self, article_id: UUID) -> Article | None: ...
 
-    async def complete(self, article_id: str, analysis: ArticleAnalysis) -> None:
-        """Store the analysis and mark the article and its attempt completed, atomically."""
+    async def get_extracted_text(self, article_id: UUID) -> str | None: ...
+
+    async def get_analyses(self, article_ids: list[UUID]) -> dict[UUID, ArticleAnalysis]: ...
+
+    async def list_unfinished_article_ids(self) -> list[UUID]:
+        """Pending and processing articles across all batches, oldest first."""
         ...
 
-    async def fail(self, article_id: str, error: JobError) -> None:
-        """Record the error and mark the article and its attempt failed."""
+    async def start_attempt(self, article_id: UUID) -> Article:
+        """Mark the article processing and count a new attempt."""
         ...
 
-    async def reset_for_retry(self, article_id: str) -> Article:
-        """Move a failed article back to pending, keeping its attempt history.
+    async def save_content(self, article_id: UUID, content: ExtractedArticle) -> None: ...
+
+    async def complete(self, article_id: UUID, analysis: ArticleAnalysis) -> None:
+        """Store the analysis (replacing any earlier one) and mark the article completed."""
+        ...
+
+    async def fail(self, article_id: UUID, error: JobError) -> None:
+        """Record the error and mark the article failed."""
+        ...
+
+    async def reset_for_retry(self, article_id: UUID) -> Article:
+        """Move a failed article back to pending, keeping its attempt count.
 
         Raises NotFoundError or ArticleNotRetryableError.
         """

@@ -2,6 +2,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from typing import Protocol
+from uuid import UUID
 
 from tech_edge.analysis.base import ArticleAnalyser
 from tech_edge.domain import ArticleStatus, JobError
@@ -24,8 +25,9 @@ class BatchProcessor:
     Pipeline per article: fetch (with retries), extract, save content, analyse, save
     analysis. Each stage has its own concurrency limit: fetching is bounded inside the
     fetcher, extraction by the worker pool's size, and analysis by a semaphore so an
-    LLM provider's rate limits are respected. Tasks live in this process, so a restart
-    loses in-flight work until a durable job queue replaces this runner.
+    LLM provider's rate limits are respected. Work runs as tasks in this process;
+    after a restart, ``resume_unfinished`` picks up whatever the database still has
+    as pending or processing.
     """
 
     def __init__(
@@ -54,20 +56,27 @@ class BatchProcessor:
         self._sleep = sleep
         self._tasks: set[asyncio.Task[None]] = set()
 
-    def submit(self, article_ids: Sequence[str]) -> None:
+    def submit(self, article_ids: Sequence[UUID]) -> None:
         """Start processing articles without waiting for them."""
         task = asyncio.create_task(self.process_articles(list(article_ids)))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def process_articles(self, article_ids: list[str]) -> None:
+    async def resume_unfinished(self) -> int:
+        """Requeue articles left pending or processing by a previous run."""
+        article_ids = await self._repository.list_unfinished_article_ids()
+        if article_ids:
+            self.submit(article_ids)
+        return len(article_ids)
+
+    async def process_articles(self, article_ids: list[UUID]) -> None:
         # process_article never raises a normal exception, so one article cannot
         # cancel the others.
         async with asyncio.TaskGroup() as group:
             for article_id in article_ids:
                 group.create_task(self.process_article(article_id))
 
-    async def process_article(self, article_id: str) -> ArticleStatus:
+    async def process_article(self, article_id: UUID) -> ArticleStatus:
         try:
             article = await self._repository.start_attempt(article_id)
             page = await retry_async(

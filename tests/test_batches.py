@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator, Sequence
+from uuid import UUID, uuid7
 
 import httpx
 import pytest
@@ -7,7 +8,7 @@ from tech_edge.analysis.models import ArticleAnalysis
 from tech_edge.api.deps import get_processor, get_repository
 from tech_edge.domain import JobError
 from tech_edge.main import app
-from tech_edge.storage.memory import InMemoryRepository
+from tech_edge.storage.repository import Repository
 from tests.helpers import make_analysis, make_content
 
 pytestmark = pytest.mark.anyio
@@ -17,15 +18,10 @@ URLS = ["https://techcrunch.com/a", "http://www.theverge.com/b", "https://arstec
 
 class RecordingProcessor:
     def __init__(self) -> None:
-        self.submitted: list[list[str]] = []
+        self.submitted: list[list[UUID]] = []
 
-    def submit(self, article_ids: Sequence[str]) -> None:
+    def submit(self, article_ids: Sequence[UUID]) -> None:
         self.submitted.append(list(article_ids))
-
-
-@pytest.fixture
-def repository() -> InMemoryRepository:
-    return InMemoryRepository()
 
 
 @pytest.fixture
@@ -35,7 +31,7 @@ def processor() -> RecordingProcessor:
 
 @pytest.fixture
 async def client(
-    repository: InMemoryRepository, processor: RecordingProcessor
+    repository: Repository, processor: RecordingProcessor
 ) -> AsyncIterator[httpx.AsyncClient]:
     app.dependency_overrides[get_repository] = lambda: repository
     app.dependency_overrides[get_processor] = lambda: processor
@@ -52,39 +48,38 @@ async def create_batch(client: httpx.AsyncClient, urls: list[str] = URLS) -> str
     return batch_id
 
 
-async def article_ids(repository: InMemoryRepository, batch_id: str) -> list[str]:
-    batch = await repository.get_batch(batch_id)
-    assert batch is not None
-    return batch.article_ids
+async def article_ids(repository: Repository, batch_id: str) -> list[str]:
+    articles, _ = await repository.list_articles(UUID(batch_id), status=None, limit=100, offset=0)
+    return [str(article.id) for article in articles]
 
 
 async def complete(
-    repository: InMemoryRepository, article_id: str, analysis: ArticleAnalysis | None = None
+    repository: Repository, article_id: str, analysis: ArticleAnalysis | None = None
 ) -> None:
-    await repository.start_attempt(article_id)
-    await repository.save_content(article_id, make_content(title=f"Title {article_id}"))
-    await repository.complete(article_id, analysis or make_analysis())
+    await repository.start_attempt(UUID(article_id))
+    await repository.save_content(UUID(article_id), make_content(title=f"Title {article_id}"))
+    await repository.complete(UUID(article_id), analysis or make_analysis())
 
 
-async def fail(repository: InMemoryRepository, article_id: str, code: str = "fetch_failed") -> None:
-    await repository.start_attempt(article_id)
-    await repository.fail(article_id, JobError(code=code, message="HTTP 404"))
+async def fail(repository: Repository, article_id: str, code: str = "fetch_failed") -> None:
+    await repository.start_attempt(UUID(article_id))
+    await repository.fail(UUID(article_id), JobError(code=code, message="HTTP 404"))
 
 
 # --- POST /batches ---------------------------------------------------------------
 
 
 async def test_create_batch_persists_and_submits(
-    client: httpx.AsyncClient, repository: InMemoryRepository, processor: RecordingProcessor
+    client: httpx.AsyncClient, repository: Repository, processor: RecordingProcessor
 ) -> None:
     response = await client.post("/api/v1/batches", json={"urls": URLS})
     assert response.status_code == 202
     body = response.json()
-    assert body["batch_id"].startswith("batch_")
+    assert UUID(body["batch_id"]).version == 7
     assert body["status"] == "pending"
     assert body["total_urls"] == 3
     ids = await article_ids(repository, body["batch_id"])
-    assert processor.submitted == [ids]
+    assert processor.submitted == [[UUID(i) for i in ids]]
 
 
 @pytest.mark.parametrize(
@@ -108,7 +103,7 @@ async def test_create_batch_rejects_invalid_input(
 
 
 async def test_status_reflects_article_progress(
-    client: httpx.AsyncClient, repository: InMemoryRepository
+    client: httpx.AsyncClient, repository: Repository
 ) -> None:
     batch_id = await create_batch(client)
     first, second, _third = await article_ids(repository, batch_id)
@@ -118,7 +113,7 @@ async def test_status_reflects_article_progress(
     assert (body["pending"], body["processing"], body["completed"], body["failed"]) == (3, 0, 0, 0)
 
     await complete(repository, first)
-    await repository.start_attempt(second)
+    await repository.start_attempt(UUID(second))
     body = (await client.get(f"/api/v1/batches/{batch_id}")).json()
     assert body["status"] == "processing"
     assert (body["pending"], body["processing"], body["completed"], body["failed"]) == (1, 1, 1, 0)
@@ -126,7 +121,7 @@ async def test_status_reflects_article_progress(
 
 
 async def test_status_completed_with_errors(
-    client: httpx.AsyncClient, repository: InMemoryRepository
+    client: httpx.AsyncClient, repository: Repository
 ) -> None:
     batch_id = await create_batch(client)
     first, second, third = await article_ids(repository, batch_id)
@@ -140,16 +135,17 @@ async def test_status_completed_with_errors(
     assert body["completed_at"] is not None
 
 
-async def test_unknown_batch_returns_404(client: httpx.AsyncClient) -> None:
-    assert (await client.get("/api/v1/batches/batch_nope")).status_code == 404
-    assert (await client.get("/api/v1/batches/batch_nope/articles")).status_code == 404
+@pytest.mark.parametrize("batch_id", ["batch_nope", str(uuid7())])
+async def test_unknown_batch_returns_404(client: httpx.AsyncClient, batch_id: str) -> None:
+    assert (await client.get(f"/api/v1/batches/{batch_id}")).status_code == 404
+    assert (await client.get(f"/api/v1/batches/{batch_id}/articles")).status_code == 404
 
 
 # --- GET /batches/{id}/articles --------------------------------------------------
 
 
 async def test_articles_include_analysis_errors_and_pending(
-    client: httpx.AsyncClient, repository: InMemoryRepository
+    client: httpx.AsyncClient, repository: Repository
 ) -> None:
     batch_id = await create_batch(client)
     first, second, third = await article_ids(repository, batch_id)
@@ -173,7 +169,7 @@ async def test_articles_include_analysis_errors_and_pending(
 
 
 async def test_articles_pagination_and_status_filter(
-    client: httpx.AsyncClient, repository: InMemoryRepository
+    client: httpx.AsyncClient, repository: Repository
 ) -> None:
     urls = [f"https://example.com/{i}" for i in range(5)]
     batch_id = await create_batch(client, urls)
@@ -200,7 +196,7 @@ async def test_articles_pagination_and_status_filter(
 
 
 async def test_retry_requeues_only_that_article_and_keeps_history(
-    client: httpx.AsyncClient, repository: InMemoryRepository, processor: RecordingProcessor
+    client: httpx.AsyncClient, repository: Repository, processor: RecordingProcessor
 ) -> None:
     batch_id = await create_batch(client)
     first, second, _third = await article_ids(repository, batch_id)
@@ -214,10 +210,9 @@ async def test_retry_requeues_only_that_article_and_keeps_history(
     assert body["id"] == second
     assert body["status"] == "pending"
     assert body["error"] is None
-    assert body["attempt_count"] == 1
-    assert body["attempts"][0]["status"] == "failed"
-    assert body["attempts"][0]["error"]["code"] == "fetch_failed"
-    assert processor.submitted == [[second]]
+    assert body["attempt_count"] == 1  # kept, not reset
+    assert body["batch_id"] == batch_id
+    assert processor.submitted == [[UUID(second)]]
 
     listing = (await client.get(f"/api/v1/batches/{batch_id}/articles")).json()
     assert len(listing["articles"]) == 3  # no duplicate record
@@ -226,7 +221,7 @@ async def test_retry_requeues_only_that_article_and_keeps_history(
 
 
 async def test_retry_rejects_articles_that_have_not_failed(
-    client: httpx.AsyncClient, repository: InMemoryRepository, processor: RecordingProcessor
+    client: httpx.AsyncClient, repository: Repository, processor: RecordingProcessor
 ) -> None:
     batch_id = await create_batch(client)
     first, second, _ = await article_ids(repository, batch_id)
@@ -236,4 +231,5 @@ async def test_retry_rejects_articles_that_have_not_failed(
     assert (await client.post(f"/api/v1/articles/{first}/retry")).status_code == 409
     assert (await client.post(f"/api/v1/articles/{second}/retry")).status_code == 409
     assert (await client.post("/api/v1/articles/article_nope/retry")).status_code == 404
+    assert (await client.post(f"/api/v1/articles/{uuid7()}/retry")).status_code == 404
     assert processor.submitted == []

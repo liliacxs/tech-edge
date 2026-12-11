@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     llm_max_repair_attempts: int = Field(default=1, ge=0)
     max_concurrent_analyses: int = Field(default=4, gt=0)
 
+    # PostgreSQL, e.g. postgresql+asyncpg://user:password@localhost:5432/tech_edge.
+    # When unset, data is kept in memory and lost on restart.
+    database_url: SecretStr | None = None
+    database_pool_size: int = Field(default=10, gt=0)
+
     # How long shutdown waits for in-flight batches before cancelling them.
     shutdown_grace_seconds: float = Field(default=10.0, ge=0)
 

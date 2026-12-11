@@ -1,16 +1,17 @@
 import asyncio
 from datetime import UTC, datetime
+from uuid import UUID
 
 import pytest
 
 from tech_edge.analysis.models import ArticleAnalysis
-from tech_edge.domain import Article, ArticleStatus, Batch
+from tech_edge.domain import Article, ArticleStatus, BatchStatus, new_batch
 from tech_edge.processing.errors import AccessDeniedError, AnalysisError, TransientFetchError
 from tech_edge.processing.extraction_pool import ExtractionPool
 from tech_edge.processing.extractor import ExtractedArticle
 from tech_edge.processing.fetcher import FetchedPage
 from tech_edge.processing.processor import BatchProcessor
-from tech_edge.storage.memory import InMemoryRepository
+from tech_edge.storage.repository import Repository
 from tests.helpers import make_analysis
 
 pytestmark = pytest.mark.anyio
@@ -54,20 +55,14 @@ async def no_sleep(_: float) -> None:
 
 
 async def setup(
+    repository: Repository,
     script: dict[str, list[Exception | bytes]],
     analyser: FakeAnalyser | None = None,
     *,
     max_concurrent_analyses: int = 4,
-) -> tuple[BatchProcessor, InMemoryRepository, FakeFetcher, dict[str, str]]:
-    repository = InMemoryRepository()
-    now = datetime.now(UTC)
-    articles = [
-        Article(id=f"article_{i}", batch_id="batch_1", url=url, created_at=now)
-        for i, url in enumerate(script)
-    ]
-    await repository.create_batch(
-        Batch(id="batch_1", created_at=now, article_ids=[a.id for a in articles]), articles
-    )
+) -> tuple[BatchProcessor, FakeFetcher, dict[str, UUID], UUID]:
+    batch, articles = new_batch(list(script), datetime.now(UTC))
+    await repository.create_batch(batch, articles)
     fetcher = FakeFetcher(script)
     processor = BatchProcessor(
         fetcher,
@@ -81,11 +76,12 @@ async def setup(
         max_text_chars=5000,
         sleep=no_sleep,
     )
-    return processor, repository, fetcher, {a.url: a.id for a in articles}
+    return processor, fetcher, {a.url: a.id for a in articles}, batch.id
 
 
-async def test_one_failure_does_not_stop_the_batch() -> None:
-    processor, repository, fetcher, ids = await setup(
+async def test_one_failure_does_not_stop_the_batch(repository: Repository) -> None:
+    processor, fetcher, ids, batch_id = await setup(
+        repository,
         {
             "https://a.com/ok": [ARTICLE_HTML],
             "https://b.com/flaky": [TransientFetchError("503"), ARTICLE_HTML],
@@ -119,23 +115,30 @@ async def test_one_failure_does_not_stop_the_batch() -> None:
     assert fetcher.calls["https://c.com/paywall"] == 1
     assert fetcher.calls["https://d.com/down"] == 3
 
-    progress = await repository.get_progress("batch_1")
-    assert progress.status == "completed_with_errors"
+    batch = await repository.get_batch(batch_id)
+    assert batch is not None
+    assert batch.status is BatchStatus.COMPLETED_WITH_ERRORS
+    assert batch.completed_at is not None
 
 
-async def test_content_is_kept_when_analysis_fails() -> None:
-    processor, repository, _, ids = await setup(
-        {"https://f.com/badllm": [ARTICLE_HTML]}, FakeAnalyser(fail_for={"https://f.com/badllm"})
+async def test_content_is_kept_when_analysis_fails(repository: Repository) -> None:
+    processor, _, ids, _ = await setup(
+        repository,
+        {"https://f.com/badllm": [ARTICLE_HTML]},
+        FakeAnalyser(fail_for={"https://f.com/badllm"}),
     )
     article_id = ids["https://f.com/badllm"]
     await processor.process_article(article_id)
-    assert article_id in await repository.get_contents([article_id])
+    article = await repository.get_article(article_id)
+    assert article is not None and article.title == "Story"
+    text = await repository.get_extracted_text(article_id)
+    assert text is not None and text.startswith("Plenty of readable words")
     assert await repository.get_analyses([article_id]) == {}
 
 
-async def test_retry_adds_an_attempt_to_the_same_record() -> None:
-    processor, repository, _, ids = await setup(
-        {"https://b.com/x": [AccessDeniedError("HTTP 403"), ARTICLE_HTML]}
+async def test_retry_adds_an_attempt_to_the_same_record(repository: Repository) -> None:
+    processor, _, ids, _ = await setup(
+        repository, {"https://b.com/x": [AccessDeniedError("HTTP 403"), ARTICLE_HTML]}
     )
     article_id = ids["https://b.com/x"]
     assert await processor.process_article(article_id) is ArticleStatus.FAILED
@@ -145,14 +148,14 @@ async def test_retry_adds_an_attempt_to_the_same_record() -> None:
 
     article = await repository.get_article(article_id)
     assert article is not None
-    assert [a.status for a in article.attempts] == [ArticleStatus.FAILED, ArticleStatus.COMPLETED]
-    assert article.attempts[0].error is not None
+    assert article.attempts == 2
+    assert article.status is ArticleStatus.COMPLETED
     assert article.error is None
 
 
-async def test_unexpected_errors_are_contained() -> None:
-    processor, repository, _, ids = await setup(
-        {"https://a.com/x": [RuntimeError("bug")], "https://b.com/y": [ARTICLE_HTML]}
+async def test_unexpected_errors_are_contained(repository: Repository) -> None:
+    processor, _, ids, _ = await setup(
+        repository, {"https://a.com/x": [RuntimeError("bug")], "https://b.com/y": [ARTICLE_HTML]}
     )
     await processor.process_articles(list(ids.values()))
     broken = await repository.get_article(ids["https://a.com/x"])
@@ -178,12 +181,31 @@ class SlowAnalyser(FakeAnalyser):
         return await super().analyse(article)
 
 
-async def test_analysis_concurrency_is_bounded() -> None:
+async def test_analysis_concurrency_is_bounded(repository: Repository) -> None:
     analyser = SlowAnalyser()
     script: dict[str, list[Exception | bytes]] = {
         f"https://site{i}.com/a": [ARTICLE_HTML] for i in range(8)
     }
-    processor, repository, _, ids = await setup(script, analyser, max_concurrent_analyses=2)
+    processor, _, ids, batch_id = await setup(
+        repository, script, analyser, max_concurrent_analyses=2
+    )
     await processor.process_articles(list(ids.values()))
     assert analyser.peak == 2
-    assert (await repository.get_progress("batch_1")).status == "completed"
+    batch = await repository.get_batch(batch_id)
+    assert batch is not None and batch.status is BatchStatus.COMPLETED
+
+
+async def test_resume_requeues_unfinished_articles(repository: Repository) -> None:
+    processor, _, ids, batch_id = await setup(
+        repository, {"https://a.com/1": [ARTICLE_HTML], "https://b.com/2": [ARTICLE_HTML]}
+    )
+    # As if the server stopped mid-article: one left processing, one never started.
+    await repository.start_attempt(ids["https://a.com/1"])
+
+    assert await processor.resume_unfinished() == 2
+    await processor.aclose(grace_seconds=5)
+
+    batch = await repository.get_batch(batch_id)
+    assert batch is not None and batch.status is BatchStatus.COMPLETED
+    resumed = await repository.get_article(ids["https://a.com/1"])
+    assert resumed is not None and resumed.attempts == 2

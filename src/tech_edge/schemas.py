@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import AnyUrl, BaseModel, Field, UrlConstraints
 
@@ -19,14 +20,14 @@ class BatchCreate(BaseModel):
 
 
 class BatchCreated(BaseModel):
-    batch_id: str
+    batch_id: UUID
     status: BatchStatus
     total_urls: int
     created_at: datetime
 
 
 class BatchProgressOut(BaseModel):
-    batch_id: str
+    batch_id: UUID
     status: BatchStatus
     total_urls: int
     completed: int
@@ -43,8 +44,9 @@ class ErrorOut(BaseModel):
 
 
 class ArticleOut(BaseModel):
-    id: str
+    id: UUID
     url: str
+    canonical_url: str | None
     title: str | None
     status: ArticleStatus
     analysis: ArticleAnalysis | None
@@ -60,19 +62,12 @@ class Pagination(BaseModel):
 
 
 class ArticleListOut(BaseModel):
-    batch_id: str
+    batch_id: UUID
     articles: list[ArticleOut]
     pagination: Pagination
 
 
-class AttemptOut(BaseModel):
-    number: int
-    status: ArticleStatus
-    started_at: datetime
-    finished_at: datetime | None
-    error: ErrorOut | None
-
-
 class ArticleDetailOut(ArticleOut):
-    batch_id: str
-    attempts: list[AttemptOut]
+    batch_id: UUID
+    created_at: datetime
+    updated_at: datetime

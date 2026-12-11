@@ -1,0 +1,26 @@
+# Local PostgreSQL for development and tests: docker compose up -d
+# Same container and volume names as the README's docker run command, so switching
+# between the two keeps your data.
+services:
+  db:
+    image: postgres:18
+    container_name: tech-edge-db
+    environment:
+      POSTGRES_USER: tech_edge
+      POSTGRES_PASSWORD: devpassword  # local development only
+      POSTGRES_DB: tech_edge
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      # Runs only when the volume is first created: adds the test database.
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tech_edge -d tech_edge"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:
+    name: tech-edge-pgdata
