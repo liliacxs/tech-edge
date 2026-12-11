@@ -60,6 +60,9 @@ class InMemoryRepository:
         counts = Counter(a.status for a in self._batch_articles(batch.id))
         batch.status, batch.completed_at = next_batch_state(batch, counts, now)
 
+    async def ping(self) -> None:
+        return None
+
     async def create_batch(self, batch: Batch, articles: list[Article]) -> None:
         self._batches[batch.id] = copy(batch)
         for article in articles:

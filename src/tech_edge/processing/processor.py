@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from contextlib import suppress
 from typing import Protocol
 from uuid import UUID
@@ -17,6 +18,15 @@ logger = logging.getLogger(__name__)
 
 class PageFetcher(Protocol):
     async def fetch(self, url: str) -> FetchedPage: ...
+
+
+def describe(claim: Claim) -> str:
+    """Identifies one attempt at one article in logs, so a failure can be traced."""
+    article = claim.article
+    return (
+        f"article={article.id} batch={article.batch_id} "
+        f"attempt={article.attempts} url={article.url}"
+    )
 
 
 class BatchProcessor:
@@ -113,7 +123,7 @@ class BatchProcessor:
             try:
                 await self._repository.release(claim)
             except Exception:
-                logger.exception("could not release article %s", claim.article.id)
+                logger.exception("could not release %s", describe(claim))
         if self._interrupted:
             logger.info("handed %d unfinished articles back to the queue", len(self._interrupted))
 
@@ -173,7 +183,7 @@ class BatchProcessor:
             for claim in held:
                 entry = self._held.get(claim.article.id)
                 if claim.article.id not in still_held and entry is not None and entry[0] is claim:
-                    logger.warning("lost the lease on article %s; stopping it", claim.article.id)
+                    logger.warning("lease lost, stopping work: %s", describe(claim))
                     entry[1].cancel()
 
     # --- pipeline -------------------------------------------------------------------
@@ -184,6 +194,9 @@ class BatchProcessor:
         Returns its final status, or None if the lease was lost and the result dropped.
         """
         article = claim.article
+        context = describe(claim)
+        started = time.monotonic()
+        logger.debug("processing %s", context)
         deadline = asyncio.timeout(self._article_timeout)
         try:
             async with deadline:
@@ -193,7 +206,7 @@ class BatchProcessor:
                     base_delay=self._retry_base_delay,
                     max_delay=self._retry_max_delay,
                     sleep=self._sleep,
-                    label=f"fetch {article.url}",
+                    label=f"fetch for {context}",
                 )
                 content = await self._extraction.extract(
                     page.content, page.final_url, max_chars=self._max_text_chars
@@ -202,9 +215,10 @@ class BatchProcessor:
                 async with self._analysis_slots:
                     analysis = await self._analyser.analyse(content)
                 await self._repository.complete(claim, analysis)
+            logger.info("completed in %.1fs: %s", time.monotonic() - started, context)
             return ArticleStatus.COMPLETED
         except LeaseLostError:
-            logger.warning("article %s: lease lost to another worker; result dropped", article.id)
+            logger.warning("lease lost to another worker, result dropped: %s", context)
             return None
         except ProcessingError as exc:
             error = JobError(code=exc.code, message=str(exc))
@@ -213,17 +227,23 @@ class BatchProcessor:
                 timeout = ArticleTimeoutError(f"gave up after {self._article_timeout:g}s")
                 error = JobError(code=timeout.code, message=str(timeout))
             else:  # a timeout that escaped some stage's own handling: a bug
-                logger.exception("unexpected timeout processing article %s", article.id)
+                logger.exception("unexpected timeout: %s", context)
                 error = JobError(code="internal_error", message="TimeoutError")
         except Exception as exc:  # last-resort guard: a bug in one job must not sink the rest
-            logger.exception("unexpected error processing article %s", article.id)
+            logger.exception("unexpected error: %s", context)
             error = JobError(code="internal_error", message=type(exc).__name__)
-        logger.warning("article %s failed [%s]: %s", article.id, error.code, error.message)
+        logger.warning(
+            "failed after %.1fs [%s] %s: %s",
+            time.monotonic() - started,
+            error.code,
+            error.message,
+            context,
+        )
         try:
             await self._repository.fail(claim, error)
         except LeaseLostError:
-            logger.warning("article %s: lease lost before its failure was recorded", article.id)
+            logger.warning("lease lost before the failure was recorded: %s", context)
             return None
         except Exception:
-            logger.exception("could not record failure for article %s", article.id)
+            logger.exception("could not record the failure: %s", context)
         return ArticleStatus.FAILED

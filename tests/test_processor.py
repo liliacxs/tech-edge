@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from uuid import UUID
@@ -343,3 +344,22 @@ async def test_work_abandoned_by_a_crashed_worker_is_finished(harness: Harness) 
     assert await harness.batch_status(batch_id) is BatchStatus.COMPLETED
     assert (await harness.article(ids["https://a.com/1"])).attempts == 2
     assert (await harness.article(ids["https://b.com/2"])).attempts == 1
+
+
+async def test_failures_are_logged_with_context(
+    harness: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    url = "https://c.com/paywall"
+    batch_id, ids = await harness.batch([url])
+    with caplog.at_level(logging.WARNING, logger="tech_edge.processing.processor"):
+        await harness.run(harness.processor(FakeFetcher({url: [AccessDeniedError("HTTP 402")]})))
+    message = next(r.getMessage() for r in caplog.records if "failed after" in r.getMessage())
+    for part in (
+        "[access_denied]",
+        "HTTP 402",
+        f"article={ids[url]}",
+        f"batch={batch_id}",
+        "attempt=1",
+        f"url={url}",
+    ):
+        assert part in message, (part, message)

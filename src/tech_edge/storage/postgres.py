@@ -117,6 +117,10 @@ class PostgresRepository:
 
     # --- reads ----------------------------------------------------------------------
 
+    async def ping(self) -> None:
+        async with self._sessions() as session:
+            await session.execute(select(1))
+
     async def create_batch(self, batch: Batch, articles: list[Article]) -> None:
         async with self._sessions.begin() as session:
             session.add(

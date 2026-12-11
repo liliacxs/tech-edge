@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException, status
 
 from tech_edge.api.deps import ProcessorDep, RepositoryDep
+from tech_edge.api.errors import responses
 from tech_edge.api.ids import IdPath, parse_id
 from tech_edge.api.mappers import article_detail_out
 from tech_edge.schemas import ArticleDetailOut
@@ -12,10 +13,7 @@ router = APIRouter(prefix="/articles", tags=["articles"])
 @router.post(
     "/{article_id}/retry",
     status_code=status.HTTP_202_ACCEPTED,
-    responses={
-        status.HTTP_404_NOT_FOUND: {"description": "Article not found"},
-        status.HTTP_409_CONFLICT: {"description": "Article is not in a failed state"},
-    },
+    responses=responses(status.HTTP_404_NOT_FOUND, status.HTTP_409_CONFLICT),
 )
 async def retry_article(
     article_id: IdPath, repository: RepositoryDep, processor: ProcessorDep

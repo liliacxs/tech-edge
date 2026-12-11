@@ -30,6 +30,10 @@ class Repository(Protocol):
     status up to date in the same transaction.
     """
 
+    async def ping(self) -> None:
+        """Raise if storage cannot be reached. Used by the health check."""
+        ...
+
     async def create_batch(self, batch: Batch, articles: list[Article]) -> None: ...
 
     async def get_batch(self, batch_id: UUID) -> Batch | None: ...

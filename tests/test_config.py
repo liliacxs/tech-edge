@@ -13,6 +13,6 @@ def test_empty_values_fall_back_to_defaults(
     monkeypatch.delenv("EXTRACTION_WORKERS", raising=False)
     settings = Settings(_env_file=env_file)
     assert settings.extraction_workers is None
-    assert settings.llm_provider is None
+    assert settings.llm_provider == "anthropic"
     assert settings.llm_api_key is None
     assert settings.max_fetch_attempts == 5

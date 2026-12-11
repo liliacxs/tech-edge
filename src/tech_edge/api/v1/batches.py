@@ -1,10 +1,11 @@
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, status
 
 from tech_edge.api.deps import ProcessorDep, RepositoryDep
+from tech_edge.api.errors import responses
 from tech_edge.api.ids import IdPath, parse_id
 from tech_edge.api.mappers import article_out
 from tech_edge.domain import ArticleStatus, Batch, new_batch
@@ -19,9 +20,7 @@ from tech_edge.storage.repository import Repository
 
 router = APIRouter(prefix="/batches", tags=["batches"])
 
-NOT_FOUND: dict[int | str, dict[str, Any]] = {
-    status.HTTP_404_NOT_FOUND: {"description": "Batch not found"}
-}
+NOT_FOUND = responses(status.HTTP_404_NOT_FOUND)
 
 
 async def find_batch(repository: Repository, batch_id: str) -> Batch:

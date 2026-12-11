@@ -2,7 +2,7 @@
 
 Asynchronous service that accepts batches of article URLs, extracts and analyses each article with an LLM, and stores the results.
 
-Status: early MVP. Batches are processed in the background and results can be read back through the API. Data is stored in PostgreSQL, which also serves as a durable job queue: work survives crashes and restarts, and any number of server processes can share it. Analysis uses an offline mock until an LLM provider adapter is added.
+Status: early MVP. Batches are processed in the background and results can be read back through the API. Data is stored in PostgreSQL, which also serves as a durable job queue: work survives crashes and restarts, and any number of server processes can share it. Analysis uses Claude when an API key is configured, and an offline mock otherwise, so everything works without any key.
 
 ## Processing pipeline
 
@@ -56,20 +56,41 @@ Clients choose what this service fetches, so it refuses to reach anything intern
 - **Redirects** are followed by the fetcher, not httpx. Every target is checked before it is requested, and its connection goes through the same address checks.
 - **Proxies.** Environment proxy settings are ignored, because a proxy would choose the destination address itself.
 
-## Setup
+## Run with Docker Compose
+
+Requires Docker with Compose. Nothing else: no Python, no API keys.
+
+```sh
+cp .env.example .env          # optional: adjust settings, or add LLM_API_KEY
+docker compose up --build     # http://127.0.0.1:8000/docs
+```
+
+Compose starts PostgreSQL, applies the migrations with a one-off `migrate` service, and then starts the app once the database is ready. The app reports ready at `/health`. Data lives in the `tech-edge-pgdata` volume, so it survives `docker compose down`. Only `docker compose down --volumes` deletes it. Ports are bound to `127.0.0.1`. Override `APP_PORT`, `POSTGRES_PORT` and the `POSTGRES_*` credentials in your shell or in `.env`.
+
+## Development setup
 
 Requires [uv](https://docs.astral.sh/uv/). uv installs Python 3.15 automatically.
 
 ```sh
 uv sync
-docker compose up -d          # PostgreSQL 18 on localhost:5432, plus a tech_edge_test database
+docker compose up -d db       # PostgreSQL 18 on localhost:5432, plus a tech_edge_test database
 uv run alembic upgrade head   # create or update the tables
 uv run fastapi dev src/tech_edge/main.py --reload-dir src   # http://127.0.0.1:8000/docs
 ```
 
-The database URL is `DATABASE_URL` in `.env`. Without it the server still starts, but keeps data in memory and logs a warning.
+The server needs `DATABASE_URL` (see `.env.example`) and refuses to start without it, so records always persist.
 
 Pass the file path and `--reload-dir src` rather than running a bare `fastapi dev`. If the project sits in an iCloud-synced folder, macOS marks files inside `.venv` as hidden. Python then skips the editable-install `.pth` file and cannot import `tech_edge`. The flag changes also make the file watcher reload the server non-stop. Passing the path puts `src` on the import path directly, and `--reload-dir src` watches only the source code. Moving the project out of iCloud fixes the problem at its root.
+
+## Configuration
+
+Every setting, external services included, comes from environment variables or `.env`. `.env.example` lists them all with their defaults. Real environment variables win over `.env`.
+
+| Service | Settings |
+|---|---|
+| PostgreSQL | `DATABASE_URL`, `DATABASE_POOL_SIZE` (Compose: `POSTGRES_*`) |
+| LLM provider | `ANALYSER`, `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_TIMEOUT_SECONDS` |
+| Websites fetched | `USER_AGENT`, timeouts, size limits, `ALLOWED_PORTS` |
 
 ## Checks
 
@@ -98,10 +119,30 @@ Several server processes, or machines, can share one database. Each runs its own
 
 ## Analysis
 
-Analysers implement one interface, so the pipeline never knows which one runs.
+The analyser is chosen at startup and logged as `analyser: …`:
 
-- **Mock** is the default, set by `ANALYSER=mock`. It uses keyword heuristics, needs no credentials, and prints each article's first 100 words to stdout.
-- **LLM**, set by `ANALYSER=llm`, works with any provider. A provider adapter is one small class with a single `complete` method, written with that provider's own SDK and registered in `src/tech_edge/analysis/factory.py`. Prompting, JSON parsing, schema validation, retries and asking the model to fix a malformed reply are shared by all providers. No adapter exists yet.
+| `ANALYSER` | `LLM_API_KEY` | Uses |
+|---|---|---|
+| `auto` (default) | set | The LLM provider in `LLM_PROVIDER` |
+| `auto` (default) | empty | The offline mock |
+| `mock` | any | The offline mock |
+| `llm` | required | The LLM provider. Startup fails without a key. |
+
+**Mock.** Keyword heuristics produce a full, schema-valid analysis with no network access or credentials. It also prints each article's first 100 words to stdout.
+
+**Claude** (`LLM_PROVIDER=anthropic`, the default) uses Anthropic's official Python SDK.
+
+- **Key.** Create an API key in the Claude Console (https://platform.claude.com) and set `LLM_API_KEY`.
+- **Model.** `LLM_MODEL` defaults to `claude-opus-5-5`. Effort is `medium`, enough for summarising and classifying news.
+- **Reply format.** Replies are constrained to the analysis JSON schema with structured outputs.
+- **Refusals.** If Claude declines an article on safety grounds, the API retries it on a fallback model it picks.
+- **Errors.** Rate limits, overload and network errors are retried with backoff. Bad keys, unknown models and refusals fail the article as `analysis_failed`, with the provider's request ID in the message.
+
+**Adding a provider.** Prompting, schema validation, retries and asking the model to fix a malformed reply are shared, so a provider is one small class:
+
+1. Create `src/tech_edge/analysis/providers/<name>.py` with a class that has a `name` property, an async `complete(system=, messages=, schema=)` returning the reply text, and a `from_settings(settings)` constructor. Use the provider's own SDK. Pass `schema` to its structured-output feature if it has one. Raise `LLMProviderError` for transient failures and `AnalysisError` for permanent ones, and do not retry inside the adapter. `providers/anthropic.py` is the example.
+2. Register it in `LLM_PROVIDERS` in `src/tech_edge/analysis/factory.py`.
+3. Set `LLM_PROVIDER=<name>`, `LLM_API_KEY` and, if needed, `LLM_MODEL`.
 
 The analysis contract is in `src/tech_edge/analysis/models.py`.
 
@@ -138,6 +179,7 @@ Interactive docs are at `/docs` while the server runs.
 | `GET /api/v1/batches/{batch_id}` | Batch status and counts per article status. |
 | `GET /api/v1/batches/{batch_id}/articles` | Articles with status, analysis or error. Takes `limit`, `offset` and `status`. |
 | `POST /api/v1/articles/{article_id}/retry` | Requeue one failed article. Its record and attempt count are kept. Returns `409` if it has not failed. |
+| `GET /health` | `200` when the app and database are up, else `503`. |
 
 IDs are UUIDs (version 7, so they sort by creation time). An unknown or malformed ID returns `404`.
 
@@ -155,4 +197,34 @@ Returns `202`:
 { "batch_id": "019b0f3e-7a9c-7d21-9c4e-3f1a2b3c4d5e", "status": "pending", "total_urls": 1, "created_at": "2026-12-10T12:00:00Z" }
 ```
 
-Invalid input returns `422`.
+Every endpoint returns at once. Processing happens in the background, and clients poll for progress.
+
+### Errors
+
+Every error, whatever its status, has the same shape. `code` is stable for programs to check, and `message` is for people. `details` lists each invalid field when a request fails validation, and is `null` otherwise.
+
+```json
+{ "error": { "code": "validation_error", "message": "The request is invalid.",
+             "details": [{ "field": "body.urls.0", "message": "Input should be a valid URL" }] } }
+```
+
+| Status | `code` |
+|---|---|
+| 404 | `not_found` |
+| 405 | `method_not_allowed` |
+| 409 | `conflict` |
+| 422 | `validation_error` |
+| 500 | `internal_error`. Details stay in the server log, not the response. |
+| 503 | `service_unavailable` |
+
+An article's own `error` field in responses uses the same `code` and `message` pair, with the codes listed under Processing pipeline.
+
+## Logging
+
+Logs go to stdout with a timestamp, level and logger name, at `LOG_LEVEL` (default `INFO`). Every article failure is one line with the error code, the message, and the article, batch, attempt and URL it concerns. Unexpected errors include a traceback.
+
+```
+2026-12-11T16:42:21+0000 WARNING tech_edge.processing.processor: failed after 0.3s [fetch_failed] HTTP 404: article=01a265fb-… batch=01a265fb-… attempt=1 url=https://example.com/missing
+```
+
+Retries, lease losses and completions are logged the same way. Errors from the LLM provider include its request ID. An unexpected error in an API request is logged with the method, path and traceback.

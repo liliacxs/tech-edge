@@ -1,25 +1,79 @@
-# Local PostgreSQL for development and tests: docker compose up -d
-# Same container and volume names as the README's docker run command, so switching
-# between the two keeps your data.
+# Runs the whole service locally: docker compose up --build
+#   db       PostgreSQL 18
+#   migrate  applies database migrations, then exits
+#   app      the API and its background worker, on http://127.0.0.1:8000
+#
+# App settings come from .env when it exists (copy .env.example). The variables below
+# can be set in your shell or in .env; their defaults suit local development only.
+# Ports are bound to 127.0.0.1, so nothing is reachable from other machines.
+name: tech-edge
+
+x-database-url: &database-url
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tech_edge}:${POSTGRES_PASSWORD:-devpassword}@db:5432/${POSTGRES_DB:-tech_edge}
+
 services:
   db:
     image: postgres:18
+    # Same container and volume names as the README's docker run command, so
+    # switching between the two keeps your data.
     container_name: tech-edge-db
     environment:
-      POSTGRES_USER: tech_edge
-      POSTGRES_PASSWORD: devpassword  # local development only
-      POSTGRES_DB: tech_edge
+      POSTGRES_USER: ${POSTGRES_USER:-tech_edge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
+      POSTGRES_DB: ${POSTGRES_DB:-tech_edge}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql
       # Runs only when the volume is first created: adds the test database.
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U tech_edge -d tech_edge"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 2s
       timeout: 3s
       retries: 15
+
+  migrate:
+    build: .
+    image: tech-edge
+    command: ["alembic", "upgrade", "head"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *database-url
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    image: tech-edge
+    pull_policy: never  # built locally by the migrate service
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *database-url
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # Longer than SHUTDOWN_GRACE_SECONDS, so running articles can finish or be handed back.
+    stop_grace_period: 30s
+    restart: unless-stopped
 
 volumes:
   pgdata:

@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_ignore_empty=True, extra="ignore")
 
     app_name: str = "Tech Edge"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     user_agent: str = "TechEdgeBot/0.1"
 
     # Concurrency: a global cap plus a per-host cap so no single site gets hammered.
@@ -41,19 +42,22 @@ class Settings(BaseSettings):
     extraction_executor: Literal["auto", "process", "thread"] = "auto"
     extraction_workers: int | None = Field(default=None, gt=0)
 
-    # Analysis. "mock" needs no credentials. "llm" uses the adapter named by
-    # LLM_PROVIDER, which reads LLM_API_KEY and LLM_MODEL.
-    analyser: Literal["mock", "llm"] = "mock"
-    llm_provider: str | None = None
+    # Analysis. "auto" uses the LLM when LLM_API_KEY is set and the offline mock
+    # otherwise; "mock" and "llm" force one. LLM_PROVIDER picks the adapter
+    # (see analysis/factory.py); LLM_MODEL defaults to that provider's default model.
+    # LLM_BASE_URL points the provider's SDK at a gateway or proxy instead.
+    analyser: Literal["auto", "mock", "llm"] = "auto"
+    llm_provider: str = "anthropic"
     llm_model: str | None = None
     llm_api_key: SecretStr | None = None
+    llm_base_url: str | None = None
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
     llm_max_attempts: int = Field(default=3, gt=0)
     llm_max_repair_attempts: int = Field(default=1, ge=0)
     max_concurrent_analyses: int = Field(default=4, gt=0)
 
     # PostgreSQL, e.g. postgresql+asyncpg://user:password@localhost:5432/tech_edge.
-    # When unset, data is kept in memory and lost on restart.
+    # Required to run the server; optional here so tools and tests can load settings.
     database_url: SecretStr | None = None
     database_pool_size: int = Field(default=10, gt=0)
 

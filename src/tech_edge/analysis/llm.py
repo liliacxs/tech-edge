@@ -2,7 +2,8 @@
 
 Everything provider-specific lives behind ``LLMClient``: one method that sends a
 system prompt and messages and returns the reply text. Prompting, parsing, validation
-and the self-correction loop are shared by every provider.
+and the self-correction loop are shared by every provider. Adapters live in
+``tech_edge.analysis.providers`` and are registered in ``analysis/factory.py``.
 """
 
 import json
@@ -10,11 +11,11 @@ import logging
 import re
 from dataclasses import dataclass
 from functools import partial
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError
 
-from tech_edge.analysis.models import ArticleAnalysis
+from tech_edge.analysis.models import ArticleAnalysis, Category, Sentiment
 from tech_edge.processing.errors import AnalysisError
 from tech_edge.processing.extractor import ExtractedArticle
 from tech_edge.processing.retry import retry_async
@@ -31,12 +32,43 @@ class ChatMessage:
 class LLMClient(Protocol):
     """A provider adapter. Implement one per provider, using that provider's SDK.
 
+    ``schema`` is the JSON Schema the reply must follow. Adapters for providers with
+    native structured output should pass it on; others may ignore it, since the
+    system prompt describes it too and every reply is validated afterwards.
+
     Raise ``LLMProviderError`` for transient failures (rate limits, 5xx, timeouts)
     so they are retried, and ``AnalysisError`` for permanent ones (bad credentials,
-    unknown model, refusals).
+    unknown model, refusals). Do not retry inside the adapter: retries, with backoff
+    that honours ``retry_after``, happen once, in LLMAnalyser.
     """
 
-    async def complete(self, *, system: str, messages: list[ChatMessage]) -> str: ...
+    @property
+    def name(self) -> str:
+        """Provider and model, for logs, e.g. "anthropic/claude-opus-5-5"."""
+        ...
+
+    async def complete(
+        self, *, system: str, messages: list[ChatMessage], schema: dict[str, Any] | None = None
+    ) -> str: ...
+
+
+# The reply's shape for providers' structured-output features. Only the structure is
+# here (types, allowed values, required fields), because providers support few
+# JSON Schema keywords; lengths and limits are enforced by ArticleAnalysis.
+_TEXT_LIST: dict[str, Any] = {"type": "array", "items": {"type": "string"}}
+RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "category": {"type": "string", "enum": [c.value for c in Category]},
+        "sentiment": {"type": "string", "enum": [s.value for s in Sentiment]},
+        "companies": _TEXT_LIST,
+        "technologies": _TEXT_LIST,
+        "key_takeaways": _TEXT_LIST,
+    },
+    "required": ["summary", "category", "sentiment", "companies", "technologies", "key_takeaways"],
+    "additionalProperties": False,
+}
 
 
 SYSTEM_PROMPT = f"""\
@@ -118,18 +150,28 @@ class LLMAnalyser:
         messages = [ChatMessage("user", build_user_prompt(article))]
         for repair in range(self._max_repair_attempts + 1):
             raw = await retry_async(
-                partial(self._client.complete, system=SYSTEM_PROMPT, messages=messages),
+                partial(
+                    self._client.complete,
+                    system=SYSTEM_PROMPT,
+                    messages=messages,
+                    schema=RESPONSE_SCHEMA,
+                ),
                 max_attempts=self._max_attempts,
                 base_delay=self._retry_base_delay,
                 max_delay=self._retry_max_delay,
-                label=f"analyse {article.url}",
+                label=f"analyse {article.url} with {self._client.name}",
             )
             try:
                 return parse_analysis(raw)
             except AnalysisError as exc:
                 if repair == self._max_repair_attempts:
                     raise
-                logger.info("malformed analysis for %s, asking for a fix: %s", article.url, exc)
+                logger.info(
+                    "malformed analysis from %s for %s, asking for a fix: %s",
+                    self._client.name,
+                    article.url,
+                    exc,
+                )
                 messages = [
                     *messages,
                     ChatMessage("assistant", raw),
