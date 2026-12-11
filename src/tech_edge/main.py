@@ -5,11 +5,12 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 
+from tech_edge.analysis.factory import build_analyser
 from tech_edge.api.v1.router import api_router
 from tech_edge.config import Settings, get_settings
-from tech_edge.processing.analyser import StdoutPreviewAnalyser
 from tech_edge.processing.fetcher import Fetcher
 from tech_edge.processing.processor import BatchProcessor
+from tech_edge.storage.memory import InMemoryRepository
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
 
@@ -32,6 +33,9 @@ def build_http_client(settings: Settings) -> httpx.AsyncClient:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
+    analyser = build_analyser(settings)  # fails fast on a misconfigured provider
+    # TODO: replace with the database-backed repository.
+    repository = InMemoryRepository()
     async with build_http_client(settings) as client:
         fetcher = Fetcher(
             client,
@@ -42,12 +46,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         processor = BatchProcessor(
             fetcher,
-            StdoutPreviewAnalyser(),
+            analyser,
+            repository,
             max_attempts=settings.max_fetch_attempts,
             retry_base_delay=settings.retry_base_delay_seconds,
             retry_max_delay=settings.retry_max_delay_seconds,
             max_text_chars=settings.max_extracted_chars,
         )
+        app.state.repository = repository
         app.state.processor = processor
         yield
         # Let running batches finish before the HTTP client closes.

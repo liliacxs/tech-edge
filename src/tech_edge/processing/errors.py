@@ -10,15 +10,21 @@ class ProcessingError(Exception):
     retryable = False
 
 
-class TransientFetchError(ProcessingError):
-    """Timeouts, connection failures, 429 and 5xx responses: worth another attempt."""
+class TransientError(ProcessingError):
+    """A failure worth another attempt, optionally after a server-requested delay."""
 
-    code = "fetch_transient"
+    code = "transient_error"
     retryable = True
 
     def __init__(self, message: str, *, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class TransientFetchError(TransientError):
+    """Timeouts, connection failures, 429 and 5xx responses from the article's site."""
+
+    code = "fetch_transient"
 
 
 class FetchError(ProcessingError):
@@ -45,3 +51,15 @@ class ExtractionError(ProcessingError):
     """The page was fetched but no readable article could be extracted."""
 
     code = "extraction_failed"
+
+
+class AnalysisError(ProcessingError):
+    """The analyser gave no valid analysis, even after asking it to correct itself."""
+
+    code = "analysis_failed"
+
+
+class LLMProviderError(TransientError):
+    """The LLM provider was unreachable, rate limited or returned a server error."""
+
+    code = "analysis_provider_unavailable"

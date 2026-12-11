@@ -1,6 +1,7 @@
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,6 +31,16 @@ class Settings(BaseSettings):
     # Size limits.
     max_response_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
     max_extracted_chars: int = Field(default=20_000, gt=0)
+
+    # Analysis. "mock" needs no credentials. "llm" uses the adapter named by
+    # LLM_PROVIDER, which reads LLM_API_KEY and LLM_MODEL.
+    analyser: Literal["mock", "llm"] = "mock"
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    llm_api_key: SecretStr | None = None
+    llm_timeout_seconds: float = Field(default=60.0, gt=0)
+    llm_max_attempts: int = Field(default=3, gt=0)
+    llm_max_repair_attempts: int = Field(default=1, ge=0)
 
     # How long shutdown waits for in-flight batches before cancelling them.
     shutdown_grace_seconds: float = Field(default=10.0, ge=0)

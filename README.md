@@ -2,7 +2,7 @@
 
 Asynchronous service that accepts batches of article URLs, extracts and analyses each article with an LLM, and stores the results.
 
-Status: early MVP. `POST /api/v1/batches` validates input, returns `202 Accepted` and processes the URLs in the background. Nothing is saved to a database yet, and the LLM step only prints a preview.
+Status: early MVP. Batches are processed in the background and results can be read back through the API. Storage is an in-memory placeholder until the database integration exists, so data is lost on restart. Analysis uses an offline mock until an LLM provider adapter is added.
 
 ## Processing pipeline
 
@@ -10,8 +10,9 @@ Each URL runs through its own pipeline, so one failure never affects the rest of
 
 1. **Fetch** the page with httpx. A global limit and a per-host limit bound concurrency. Each attempt has connect, read and overall timeouts, and the response size is capped.
 2. **Extract** the title, article text, canonical URL and publication date with [trafilatura](https://trafilatura.readthedocs.io/). Navigation, ads, comments and tables are dropped. Text is cut to a maximum length before analysis.
-3. **Analyse.** For now this prints the title and first 100 words to stdout.
-4. **Persist.** Not built yet.
+3. **Save the content.** The extracted content is stored apart from the analysis.
+4. **Analyse** with the configured analyser, and validate the result against the `ArticleAnalysis` schema.
+5. **Save the analysis** and mark the article completed.
 
 Timeouts, connection errors, `408`, `425`, `429` and `5xx` responses are retried up to 3 attempts in total. Retries use exponential backoff with jitter and honour `Retry-After`. Other failures are recorded at once with an error code:
 
@@ -23,6 +24,8 @@ Timeouts, connection errors, `408`, `425`, `429` and `5xx` responses are retried
 | `unsupported_content_type` | Not an HTML page, for example a PDF. |
 | `response_too_large` | Body larger than the size limit. |
 | `extraction_failed` | No readable article found, or too little text. |
+| `analysis_failed` | The analyser's output was still invalid after asking it to correct itself. |
+| `analysis_provider_unavailable` | The LLM provider kept failing after retries. |
 | `internal_error` | Unexpected bug, logged with a traceback. |
 
 All limits are set through environment variables or a `.env` file, named after the settings in capitals, such as `MAX_FETCH_ATTEMPTS`. See `src/tech_edge/config.py`.
@@ -48,7 +51,31 @@ uv run ruff check . && uv run ruff format --check .
 uv run mypy src tests
 ```
 
+## Analysis
+
+Analysers implement one interface, so the pipeline never knows which one runs.
+
+- **Mock** is the default, set by `ANALYSER=mock`. It uses keyword heuristics, needs no credentials, and prints each article's first 100 words to stdout.
+- **LLM**, set by `ANALYSER=llm`, works with any provider. A provider adapter is one small class with a single `complete` method, written with that provider's own SDK and registered in `src/tech_edge/analysis/factory.py`. Prompting, JSON parsing, schema validation, retries and asking the model to fix a malformed reply are shared by all providers. No adapter exists yet.
+
+The analysis contract is in `src/tech_edge/analysis/models.py`.
+
+## Storage
+
+`src/tech_edge/storage/repository.py` defines the storage interface. `InMemoryRepository` is a placeholder that keeps everything in process memory. A database implementation replaces it by implementing the same methods and changing one line in `src/tech_edge/main.py`.
+
 ## API
+
+Interactive docs are at `/docs` while the server runs.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v1/batches` | Submit 1 to 100 URLs. Returns `202` with a batch ID. |
+| `GET /api/v1/batches/{batch_id}` | Batch status and counts per article status. |
+| `GET /api/v1/batches/{batch_id}/articles` | Articles with status, analysis or error. Takes `limit`, `offset` and `status`. |
+| `POST /api/v1/articles/{article_id}/retry` | Requeue one failed article. Returns `409` if it has not failed. |
+
+A batch is `completed_with_errors` when every article has finished, at least one failed and at least one succeeded.
 
 `POST /api/v1/batches` accepts 1 to 100 `http`/`https` URLs.
 

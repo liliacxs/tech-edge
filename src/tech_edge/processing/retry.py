@@ -3,7 +3,7 @@ import logging
 import random
 from collections.abc import Awaitable, Callable
 
-from tech_edge.processing.errors import ProcessingError, TransientFetchError
+from tech_edge.processing.errors import ProcessingError, TransientError
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ async def retry_async[T](
             if not exc.retryable or attempt == max_attempts:
                 raise
             delay = backoff_delay(attempt, base=base_delay, cap=max_delay)
-            if isinstance(exc, TransientFetchError) and exc.retry_after is not None:
+            if isinstance(exc, TransientError) and exc.retry_after is not None:
                 delay = max(delay, min(exc.retry_after, max_delay))
             logger.info(
                 "%s failed (attempt %d/%d): %s; retrying in %.2fs",
