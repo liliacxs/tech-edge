@@ -58,6 +58,18 @@ class Article:
     error: JobError | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Claim:
+    """A worker's lease on one article.
+
+    The token proves the lease is still this worker's: once a lease expires and
+    another worker claims the article, writes carrying the old token are refused.
+    """
+
+    article: Article
+    token: UUID
+
+
 @dataclass(slots=True)
 class Batch:
     id: UUID

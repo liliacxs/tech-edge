@@ -2,35 +2,59 @@
 
 Asynchronous service that accepts batches of article URLs, extracts and analyses each article with an LLM, and stores the results.
 
-Status: early MVP. Batches are processed in the background and results can be read back through the API. Data is stored in PostgreSQL, and work left unfinished by a crash or restart is picked up again on startup. Analysis uses an offline mock until an LLM provider adapter is added.
+Status: early MVP. Batches are processed in the background and results can be read back through the API. Data is stored in PostgreSQL, which also serves as a durable job queue: work survives crashes and restarts, and any number of server processes can share it. Analysis uses an offline mock until an LLM provider adapter is added.
 
 ## Processing pipeline
 
 Each URL runs through its own pipeline, so one failure never affects the rest of the batch.
 
-1. **Fetch** the page with httpx. A global limit and a per-host limit bound concurrency. Each attempt has connect, read and overall timeouts, and the response size is capped.
+1. **Fetch** the page with httpx. A global limit and a per-host limit bound concurrency. Each attempt has connect, read and overall timeouts, and the response size is capped. Redirects are followed one hop at a time, and every hop passes the SSRF checks below.
 2. **Extract** the title, article text, canonical URL and publication date with [trafilatura](https://trafilatura.readthedocs.io/). Navigation, ads, comments and tables are dropped. Text is cut to a maximum length before analysis.
 3. **Save the content.** The extracted content is stored apart from the analysis.
 4. **Analyse** with the configured analyser, and validate the result against the `ArticleAnalysis` schema.
 5. **Save the analysis** and mark the article completed.
 
-Timeouts, connection errors, `408`, `425`, `429` and `5xx` responses are retried up to 3 attempts in total. Retries use exponential backoff with jitter and honour `Retry-After`. Other failures are recorded at once with an error code:
+The whole pipeline for one article, retries included, is also bounded by `ARTICLE_TIMEOUT_SECONDS` (10 minutes), so no article can hold a worker forever.
+
+Timeouts, connection errors, temporary DNS failures, `408`, `425`, `429` and `5xx` responses are retried up to 3 attempts in total. Retries use exponential backoff with jitter and honour `Retry-After`. Other failures are recorded at once with an error code:
 
 | Code | Meaning |
 |---|---|
 | `fetch_transient` | Still failing after all retries. |
 | `fetch_failed` | Permanent HTTP error such as `404`, or too many redirects. |
+| `dns_not_found` | The host name does not exist. |
+| `blocked_destination` | The URL, a redirect, or the host's DNS answer points at an internal address or a disallowed port. |
 | `access_denied` | `401`, `402`, `403` or `451`, usually a login wall or paywall. |
 | `unsupported_content_type` | Not an HTML page, for example a PDF. |
 | `response_too_large` | Body larger than the size limit. |
 | `extraction_failed` | No readable article found, or too little text. |
 | `analysis_failed` | The analyser's output was still invalid after asking it to correct itself. |
 | `analysis_provider_unavailable` | The LLM provider kept failing after retries. |
+| `article_timeout` | The article's whole pipeline ran past `ARTICLE_TIMEOUT_SECONDS`. |
 | `internal_error` | Unexpected bug, logged with a traceback. |
 
 All limits are set through environment variables or a `.env` file, named after the settings in capitals, such as `MAX_FETCH_ATTEMPTS`. See `src/tech_edge/config.py`.
 
-Jobs run as tasks inside the API process. On shutdown, running batches get a short grace period before being cancelled, and a crash or restart loses in-flight work. A database-backed job queue will fix that.
+## Job queue
+
+Articles in the database are the queue, so a job exists as soon as its batch is accepted. Each server process runs a worker that claims up to `MAX_ARTICLES_IN_FLIGHT` articles at a time.
+
+- **Claiming** uses `SELECT … FOR UPDATE SKIP LOCKED`, so workers in any number of processes never receive the same article and never wait on each other.
+- **Leases.** A claim is a lease of `LEASE_SECONDS` with a random token. The worker extends it every third of that time while it works. If the worker crashes, the lease expires and another worker claims the article again. Each claim counts as an attempt.
+- **Fencing.** Saving content, the analysis or a failure requires the current lease token, all in one transaction with the status change. A worker that lost its lease, for example after a long pause, cannot overwrite the newer worker's result: its write is refused and it drops its work. Its heartbeat also notices the lost lease and stops the work early.
+- **Shutdown.** Running articles get `SHUTDOWN_GRACE_SECONDS` to finish. The rest are handed back as pending at once, rather than waiting for their leases to expire.
+- **Waking.** A new batch or a retry wakes the local worker immediately. Other processes find the work at their next poll, every `QUEUE_POLL_SECONDS`.
+
+## SSRF protection
+
+Clients choose what this service fetches, so it refuses to reach anything internal. Code: `src/tech_edge/processing/network_guard.py`.
+
+- **Addresses.** Only globally routable unicast addresses are allowed. Loopback, private ranges, link-local (including `169.254.169.254`, the AWS, Azure and GCP metadata address), carrier-grade NAT (including Alibaba Cloud's metadata address), unique-local IPv6 (including `fd00:ec2::254`), multicast and reserved ranges are refused. So are IPv6 forms that embed one of those IPv4 addresses (mapped, 6to4, Teredo, NAT64).
+- **Names and ports.** `localhost`, `*.local`, `*.internal`, `metadata.google.internal` and similar names are refused. Only ports in `ALLOWED_PORTS` (80 and 443) and the `http` and `https` schemes are allowed.
+- **At submission**, URLs with an internal host, IP literal or disallowed port are rejected with `422`. The URL parser also turns disguised forms such as `http://2130706433/` into `127.0.0.1`.
+- **On every connection**, the host name is resolved by the service itself. Every address returned is checked, and the socket connects to the exact address that was checked. A name that answers differently on a second lookup (DNS rebinding) cannot slip through, because there is no second lookup. A name with any internal address is refused outright. TLS still verifies the certificate against the original host name.
+- **Redirects** are followed by the fetcher, not httpx. Every target is checked before it is requested, and its connection goes through the same address checks.
+- **Proxies.** Environment proxy settings are ignored, because a proxy would choose the destination address itself.
 
 ## Setup
 
@@ -70,7 +94,7 @@ Each pipeline stage uses the kind of concurrency that suits its work.
 
 The GIL stops ordinary threads from parsing in parallel. Measured on a 12-core machine, extracting 32 copies of a large Wikipedia page took 10.6s on one thread, 12.3s on 8 threads and 2.3s on 8 processes. The pool therefore uses processes on a normal Python build. On the free-threaded build (`python3.15t`) threads do run in parallel, 3.1 times faster in the same test, so `EXTRACTION_EXECUTOR=auto` uses threads there. If a page crashes a worker process, the pool restarts and only that page fails.
 
-Run a single server process for now. Every process resumes all unfinished articles when it starts, so two processes would process the same articles twice. Letting workers claim articles in the database (`SELECT … FOR UPDATE SKIP LOCKED`) would remove this limit.
+Several server processes, or machines, can share one database. Each runs its own worker and its own extraction pool, so size `EXTRACTION_WORKERS` for the machine and `MAX_ARTICLES_IN_FLIGHT` for the share of work each process should hold.
 
 ## Analysis
 
@@ -100,7 +124,7 @@ PostgreSQL 18, through SQLAlchemy 2 (async) and asyncpg. Tables are defined in `
 
 A batch's status is stored on its row. Every change to an article's status locks the batch row, updates the article and recounts the batch in one transaction, so the stored status stays correct when several articles finish at once.
 
-On startup the server requeues every article still `pending` or `processing`. A shutdown that runs out of grace time therefore loses nothing.
+`lease_token` and `lease_expires_at` on `articles` implement the job queue (see Job queue). The claim query uses `ix_articles_unfinished`, and lease updates go by primary key.
 
 To change the schema, edit `tables.py`, then run `uv run alembic revision --autogenerate -m "what changed"`. Review the generated file and apply it with `uv run alembic upgrade head`.
 

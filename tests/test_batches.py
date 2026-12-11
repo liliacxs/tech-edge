@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator
 from uuid import UUID, uuid7
 
 import httpx
@@ -6,7 +6,7 @@ import pytest
 
 from tech_edge.analysis.models import ArticleAnalysis
 from tech_edge.api.deps import get_processor, get_repository
-from tech_edge.domain import JobError
+from tech_edge.domain import Claim, JobError
 from tech_edge.main import app
 from tech_edge.storage.repository import Repository
 from tests.helpers import make_analysis, make_content
@@ -18,10 +18,10 @@ URLS = ["https://techcrunch.com/a", "http://www.theverge.com/b", "https://arstec
 
 class RecordingProcessor:
     def __init__(self) -> None:
-        self.submitted: list[list[UUID]] = []
+        self.wakes = 0
 
-    def submit(self, article_ids: Sequence[UUID]) -> None:
-        self.submitted.append(list(article_ids))
+    def wake(self) -> None:
+        self.wakes += 1
 
 
 @pytest.fixture
@@ -53,17 +53,24 @@ async def article_ids(repository: Repository, batch_id: str) -> list[str]:
     return [str(article.id) for article in articles]
 
 
+async def claim_next(repository: Repository, article_id: str) -> Claim:
+    """Claim the next article from the queue, which hands them out in submission order."""
+    (claim,) = await repository.claim(1, lease_seconds=60)
+    assert str(claim.article.id) == article_id
+    return claim
+
+
 async def complete(
     repository: Repository, article_id: str, analysis: ArticleAnalysis | None = None
 ) -> None:
-    await repository.start_attempt(UUID(article_id))
-    await repository.save_content(UUID(article_id), make_content(title=f"Title {article_id}"))
-    await repository.complete(UUID(article_id), analysis or make_analysis())
+    claim = await claim_next(repository, article_id)
+    await repository.save_content(claim, make_content(title=f"Title {article_id}"))
+    await repository.complete(claim, analysis or make_analysis())
 
 
 async def fail(repository: Repository, article_id: str, code: str = "fetch_failed") -> None:
-    await repository.start_attempt(UUID(article_id))
-    await repository.fail(UUID(article_id), JobError(code=code, message="HTTP 404"))
+    claim = await claim_next(repository, article_id)
+    await repository.fail(claim, JobError(code=code, message="HTTP 404"))
 
 
 # --- POST /batches ---------------------------------------------------------------
@@ -78,8 +85,10 @@ async def test_create_batch_persists_and_submits(
     assert UUID(body["batch_id"]).version == 7
     assert body["status"] == "pending"
     assert body["total_urls"] == 3
-    ids = await article_ids(repository, body["batch_id"])
-    assert processor.submitted == [[UUID(i) for i in ids]]
+    assert len(await article_ids(repository, body["batch_id"])) == 3
+    assert processor.wakes == 1
+    (claim, *_) = await repository.claim(10, lease_seconds=60)
+    assert claim.article.url == URLS[0]
 
 
 @pytest.mark.parametrize(
@@ -90,13 +99,22 @@ async def test_create_batch_persists_and_submits(
         {"urls": ["not-a-url"]},
         {"urls": ["ftp://example.com/file"]},
         {"urls": [f"https://example.com/{i}" for i in range(101)]},
+        # Server-side request forgery: internal destinations are refused up front.
+        {"urls": ["http://localhost/admin"]},
+        {"urls": ["http://127.0.0.1/"]},
+        {"urls": ["http://[::1]/"]},
+        {"urls": ["http://10.0.0.5/"]},
+        {"urls": ["http://169.254.169.254/latest/meta-data/"]},
+        {"urls": ["http://metadata.google.internal/computeMetadata/v1/"]},
+        {"urls": ["https://example.com:8443/a"]},
+        {"urls": ["https://example.com/ok", "http://192.168.1.1/router"]},
     ],
 )
 async def test_create_batch_rejects_invalid_input(
     client: httpx.AsyncClient, processor: RecordingProcessor, payload: dict[str, object]
 ) -> None:
     assert (await client.post("/api/v1/batches", json=payload)).status_code == 422
-    assert processor.submitted == []
+    assert processor.wakes == 0
 
 
 # --- GET /batches/{id} -----------------------------------------------------------
@@ -113,7 +131,7 @@ async def test_status_reflects_article_progress(
     assert (body["pending"], body["processing"], body["completed"], body["failed"]) == (3, 0, 0, 0)
 
     await complete(repository, first)
-    await repository.start_attempt(UUID(second))
+    await claim_next(repository, second)
     body = (await client.get(f"/api/v1/batches/{batch_id}")).json()
     assert body["status"] == "processing"
     assert (body["pending"], body["processing"], body["completed"], body["failed"]) == (1, 1, 1, 0)
@@ -175,7 +193,7 @@ async def test_articles_pagination_and_status_filter(
     batch_id = await create_batch(client, urls)
     ids = await article_ids(repository, batch_id)
     await complete(repository, ids[0])
-    await complete(repository, ids[3])
+    await complete(repository, ids[1])
 
     page = (await client.get(f"/api/v1/batches/{batch_id}/articles?limit=2&offset=2")).json()
     assert [a["id"] for a in page["articles"]] == ids[2:4]
@@ -185,7 +203,7 @@ async def test_articles_pagination_and_status_filter(
     assert last["pagination"]["next_offset"] is None
 
     done = (await client.get(f"/api/v1/batches/{batch_id}/articles?status=completed")).json()
-    assert [a["id"] for a in done["articles"]] == [ids[0], ids[3]]
+    assert [a["id"] for a in done["articles"]] == [ids[0], ids[1]]
     assert done["pagination"]["total"] == 2
 
     bad = await client.get(f"/api/v1/batches/{batch_id}/articles?limit=500")
@@ -202,7 +220,7 @@ async def test_retry_requeues_only_that_article_and_keeps_history(
     first, second, _third = await article_ids(repository, batch_id)
     await complete(repository, first)
     await fail(repository, second)
-    processor.submitted.clear()
+    processor.wakes = 0
 
     response = await client.post(f"/api/v1/articles/{second}/retry")
     assert response.status_code == 202
@@ -212,7 +230,7 @@ async def test_retry_requeues_only_that_article_and_keeps_history(
     assert body["error"] is None
     assert body["attempt_count"] == 1  # kept, not reset
     assert body["batch_id"] == batch_id
-    assert processor.submitted == [[UUID(second)]]
+    assert processor.wakes == 1
 
     listing = (await client.get(f"/api/v1/batches/{batch_id}/articles")).json()
     assert len(listing["articles"]) == 3  # no duplicate record
@@ -226,10 +244,10 @@ async def test_retry_rejects_articles_that_have_not_failed(
     batch_id = await create_batch(client)
     first, second, _ = await article_ids(repository, batch_id)
     await complete(repository, first)
-    processor.submitted.clear()
+    processor.wakes = 0
 
     assert (await client.post(f"/api/v1/articles/{first}/retry")).status_code == 409
     assert (await client.post(f"/api/v1/articles/{second}/retry")).status_code == 409
     assert (await client.post("/api/v1/articles/article_nope/retry")).status_code == 404
     assert (await client.post(f"/api/v1/articles/{uuid7()}/retry")).status_code == 404
-    assert processor.submitted == []
+    assert processor.wakes == 0

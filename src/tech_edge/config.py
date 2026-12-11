@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     total_fetch_timeout_seconds: float = Field(default=30.0, gt=0)
     max_redirects: int = Field(default=5, ge=0)
 
+    # SSRF protection: only these ports may be fetched. Private, loopback, link-local
+    # and cloud metadata addresses are always refused.
+    allowed_ports: list[int] = Field(default=[80, 443], min_length=1)
+
     # Retries for transient failures, with exponential backoff and full jitter.
     max_fetch_attempts: int = Field(default=3, gt=0)
     retry_base_delay_seconds: float = Field(default=1.0, ge=0)
@@ -52,6 +56,15 @@ class Settings(BaseSettings):
     # When unset, data is kept in memory and lost on restart.
     database_url: SecretStr | None = None
     database_pool_size: int = Field(default=10, gt=0)
+
+    # Job queue. A worker holds up to max_articles_in_flight articles on leases of
+    # lease_seconds, extended while it works; a crashed worker's articles are claimed
+    # again once its leases expire. article_timeout_seconds bounds one article's whole
+    # pipeline, retries and waiting for an analysis slot included.
+    max_articles_in_flight: int = Field(default=20, gt=0)
+    lease_seconds: float = Field(default=60.0, gt=0)
+    queue_poll_seconds: float = Field(default=2.0, gt=0)
+    article_timeout_seconds: float = Field(default=600.0, gt=0)
 
     # How long shutdown waits for in-flight batches before cancelling them.
     shutdown_grace_seconds: float = Field(default=10.0, ge=0)

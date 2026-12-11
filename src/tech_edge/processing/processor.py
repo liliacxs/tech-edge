@@ -1,16 +1,16 @@
 import asyncio
 import logging
-from collections.abc import Sequence
+from contextlib import suppress
 from typing import Protocol
 from uuid import UUID
 
 from tech_edge.analysis.base import ArticleAnalyser
-from tech_edge.domain import ArticleStatus, JobError
-from tech_edge.processing.errors import ProcessingError
+from tech_edge.domain import ArticleStatus, Claim, JobError
+from tech_edge.processing.errors import ArticleTimeoutError, ProcessingError
 from tech_edge.processing.extraction_pool import ExtractionPool
 from tech_edge.processing.fetcher import FetchedPage
 from tech_edge.processing.retry import Sleep, retry_async
-from tech_edge.storage.repository import Repository
+from tech_edge.storage.repository import LeaseLostError, Repository
 
 logger = logging.getLogger(__name__)
 
@@ -20,14 +20,18 @@ class PageFetcher(Protocol):
 
 
 class BatchProcessor:
-    """Runs articles through the pipeline in the background, each one independently.
+    """A queue worker: claims articles from storage and runs each through the pipeline.
 
     Pipeline per article: fetch (with retries), extract, save content, analyse, save
-    analysis. Each stage has its own concurrency limit: fetching is bounded inside the
-    fetcher, extraction by the worker pool's size, and analysis by a semaphore so an
-    LLM provider's rate limits are respected. Work runs as tasks in this process;
-    after a restart, ``resume_unfinished`` picks up whatever the database still has
-    as pending or processing.
+    analysis. Articles are independent: one failing never affects another.
+
+    Work lives in the database, not in this process. The worker claims up to
+    ``max_in_flight`` articles at a time on leases it keeps extending while it works.
+    If the process dies, its leases expire and any worker, here or in another
+    process, picks the articles up again. On a clean shutdown, unfinished articles are
+    handed back at once. Each stage also has its own concurrency limit: fetching
+    inside the fetcher, extraction by the worker pool's size, and analysis by a
+    semaphore so an LLM provider's rate limits are respected.
     """
 
     def __init__(
@@ -37,6 +41,10 @@ class BatchProcessor:
         repository: Repository,
         extraction: ExtractionPool,
         *,
+        max_in_flight: int,
+        lease_seconds: float,
+        poll_interval: float,
+        article_timeout: float,
         max_concurrent_analyses: int,
         max_attempts: int,
         retry_base_delay: float,
@@ -48,70 +56,174 @@ class BatchProcessor:
         self._analyser = analyser
         self._repository = repository
         self._extraction = extraction
+        self._max_in_flight = max_in_flight
+        self._lease_seconds = lease_seconds
+        self._poll_interval = poll_interval
+        self._article_timeout = article_timeout
         self._analysis_slots = asyncio.Semaphore(max_concurrent_analyses)
         self._max_attempts = max_attempts
         self._retry_base_delay = retry_base_delay
         self._retry_max_delay = retry_max_delay
         self._max_text_chars = max_text_chars
         self._sleep = sleep
-        self._tasks: set[asyncio.Task[None]] = set()
 
-    def submit(self, article_ids: Sequence[UUID]) -> None:
-        """Start processing articles without waiting for them."""
-        task = asyncio.create_task(self.process_articles(list(article_ids)))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._held: dict[UUID, tuple[Claim, asyncio.Task[None]]] = {}
+        self._interrupted: list[Claim] = []
+        self._wake = asyncio.Event()
+        self._idle = asyncio.Event()
+        self._closing = False
+        self._runner: asyncio.Task[None] | None = None
+        self._heartbeat: asyncio.Task[None] | None = None
 
-    async def resume_unfinished(self) -> int:
-        """Requeue articles left pending or processing by a previous run."""
-        article_ids = await self._repository.list_unfinished_article_ids()
-        if article_ids:
-            self.submit(article_ids)
-        return len(article_ids)
+    # --- lifecycle ------------------------------------------------------------------
 
-    async def process_articles(self, article_ids: list[UUID]) -> None:
-        # process_article never raises a normal exception, so one article cannot
-        # cancel the others.
-        async with asyncio.TaskGroup() as group:
-            for article_id in article_ids:
-                group.create_task(self.process_article(article_id))
+    def start(self) -> None:
+        if self._runner is None:
+            self._runner = asyncio.create_task(self._run(), name="queue-runner")
+            self._heartbeat = asyncio.create_task(self._keep_leases(), name="lease-heartbeat")
 
-    async def process_article(self, article_id: UUID) -> ArticleStatus:
-        try:
-            article = await self._repository.start_attempt(article_id)
-            page = await retry_async(
-                lambda: self._fetcher.fetch(article.url),
-                max_attempts=self._max_attempts,
-                base_delay=self._retry_base_delay,
-                max_delay=self._retry_max_delay,
-                sleep=self._sleep,
-                label=f"fetch {article.url}",
-            )
-            content = await self._extraction.extract(
-                page.content, page.final_url, max_chars=self._max_text_chars
-            )
-            await self._repository.save_content(article_id, content)
-            async with self._analysis_slots:
-                analysis = await self._analyser.analyse(content)
-            await self._repository.complete(article_id, analysis)
-            return ArticleStatus.COMPLETED
-        except ProcessingError as exc:
-            logger.warning("article %s failed [%s]: %s", article_id, exc.code, exc)
-            error = JobError(code=exc.code, message=str(exc))
-        except Exception as exc:  # last-resort guard: a bug in one job must not sink the rest
-            logger.exception("unexpected error processing article %s", article_id)
-            error = JobError(code="internal_error", message=type(exc).__name__)
-        try:
-            await self._repository.fail(article_id, error)
-        except Exception:
-            logger.exception("could not record failure for article %s", article_id)
-        return ArticleStatus.FAILED
+    def wake(self) -> None:
+        """New work may be waiting: claim now rather than at the next poll."""
+        self._wake.set()
+
+    async def wait_idle(self) -> None:
+        """Wait until nothing is claimable and nothing is in flight. For tests and tools."""
+        assert self._runner is not None, "start() the processor first"
+        self._idle.clear()
+        self.wake()
+        await self._idle.wait()
 
     async def aclose(self, grace_seconds: float) -> None:
-        """Wait up to ``grace_seconds`` for running work, then cancel the rest."""
-        if not self._tasks:
-            return
-        _, pending = await asyncio.wait(set(self._tasks), timeout=grace_seconds)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        """Stop claiming, give running articles ``grace_seconds`` to finish, then cancel
+        the rest and hand them back to the queue."""
+        self._closing = True
+        self.wake()
+        if self._runner is not None:
+            await asyncio.gather(self._runner, return_exceptions=True)
+        tasks = [task for _, task in self._held.values()]
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=grace_seconds)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        if self._heartbeat is not None:
+            self._heartbeat.cancel()
+            await asyncio.gather(self._heartbeat, return_exceptions=True)
+        for claim in self._interrupted:
+            try:
+                await self._repository.release(claim)
+            except Exception:
+                logger.exception("could not release article %s", claim.article.id)
+        if self._interrupted:
+            logger.info("handed %d unfinished articles back to the queue", len(self._interrupted))
+
+    # --- queue ----------------------------------------------------------------------
+
+    async def _run(self) -> None:
+        while not self._closing:
+            self._wake.clear()
+            free = self._max_in_flight - len(self._held)
+            claims: list[Claim] = []
+            if free > 0:
+                try:
+                    claims = await self._repository.claim(free, self._lease_seconds)
+                except Exception:
+                    logger.exception("claiming work failed; trying again shortly")
+            for claim in claims:
+                if self._closing:
+                    self._interrupted.append(claim)
+                else:
+                    self._spawn(claim)
+            if not claims and not self._held and not self._wake.is_set():
+                self._idle.set()
+            with suppress(TimeoutError):
+                async with asyncio.timeout(self._poll_interval):
+                    await self._wake.wait()
+
+    def _spawn(self, claim: Claim) -> None:
+        task = asyncio.create_task(self._work(claim), name=f"article-{claim.article.id}")
+        self._held[claim.article.id] = (claim, task)
+
+        def finished(_: asyncio.Task[None]) -> None:
+            self._held.pop(claim.article.id, None)
+            self.wake()  # a slot is free
+
+        task.add_done_callback(finished)
+
+    async def _work(self, claim: Claim) -> None:
+        try:
+            await self.process_article(claim)
+        except asyncio.CancelledError:
+            if self._closing:
+                self._interrupted.append(claim)
+            raise
+
+    async def _keep_leases(self) -> None:
+        """Extend held leases well before they expire; stop work whose lease was lost."""
+        while True:
+            await asyncio.sleep(self._lease_seconds / 3)
+            held = [claim for claim, _ in self._held.values()]
+            if not held:
+                continue
+            try:
+                still_held = await self._repository.extend_leases(held, self._lease_seconds)
+            except Exception:
+                logger.exception("could not extend leases; trying again shortly")
+                continue
+            for claim in held:
+                entry = self._held.get(claim.article.id)
+                if claim.article.id not in still_held and entry is not None and entry[0] is claim:
+                    logger.warning("lost the lease on article %s; stopping it", claim.article.id)
+                    entry[1].cancel()
+
+    # --- pipeline -------------------------------------------------------------------
+
+    async def process_article(self, claim: Claim) -> ArticleStatus | None:
+        """Run one claimed article to completion or failure.
+
+        Returns its final status, or None if the lease was lost and the result dropped.
+        """
+        article = claim.article
+        deadline = asyncio.timeout(self._article_timeout)
+        try:
+            async with deadline:
+                page = await retry_async(
+                    lambda: self._fetcher.fetch(article.url),
+                    max_attempts=self._max_attempts,
+                    base_delay=self._retry_base_delay,
+                    max_delay=self._retry_max_delay,
+                    sleep=self._sleep,
+                    label=f"fetch {article.url}",
+                )
+                content = await self._extraction.extract(
+                    page.content, page.final_url, max_chars=self._max_text_chars
+                )
+                await self._repository.save_content(claim, content)
+                async with self._analysis_slots:
+                    analysis = await self._analyser.analyse(content)
+                await self._repository.complete(claim, analysis)
+            return ArticleStatus.COMPLETED
+        except LeaseLostError:
+            logger.warning("article %s: lease lost to another worker; result dropped", article.id)
+            return None
+        except ProcessingError as exc:
+            error = JobError(code=exc.code, message=str(exc))
+        except TimeoutError:
+            if deadline.expired():
+                timeout = ArticleTimeoutError(f"gave up after {self._article_timeout:g}s")
+                error = JobError(code=timeout.code, message=str(timeout))
+            else:  # a timeout that escaped some stage's own handling: a bug
+                logger.exception("unexpected timeout processing article %s", article.id)
+                error = JobError(code="internal_error", message="TimeoutError")
+        except Exception as exc:  # last-resort guard: a bug in one job must not sink the rest
+            logger.exception("unexpected error processing article %s", article.id)
+            error = JobError(code="internal_error", message=type(exc).__name__)
+        logger.warning("article %s failed [%s]: %s", article.id, error.code, error.message)
+        try:
+            await self._repository.fail(claim, error)
+        except LeaseLostError:
+            logger.warning("article %s: lease lost before its failure was recorded", article.id)
+            return None
+        except Exception:
+            logger.exception("could not record failure for article %s", article.id)
+        return ArticleStatus.FAILED

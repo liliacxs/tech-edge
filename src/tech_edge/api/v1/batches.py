@@ -39,7 +39,7 @@ async def create_batch(
     """Accept a batch of article URLs and start processing them in the background."""
     batch, articles = new_batch([str(url) for url in payload.urls], datetime.now(UTC))
     await repository.create_batch(batch, articles)
-    processor.submit([article.id for article in articles])
+    processor.wake()
     return BatchCreated(
         batch_id=batch.id,
         status=batch.status,

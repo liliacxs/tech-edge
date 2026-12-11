@@ -57,6 +57,11 @@ class ArticleRow(Base):
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
     attempts: Mapped[int] = mapped_column(default=0, server_default="0")
+    # Job queue lease: set while a worker holds the article. Every write of a result
+    # must present the token, so a worker whose lease expired cannot overwrite the
+    # work of the worker that took over.
+    lease_token: Mapped[UUID | None]
+    lease_expires_at: Mapped[datetime | None]
     created_at: Mapped[datetime]
     updated_at: Mapped[datetime]
 
@@ -65,8 +70,9 @@ class ArticleRow(Base):
         # listing with or without a status filter, and the foreign key on batch_id,
         # which Postgres does not index by itself.
         Index("ix_articles_batch_id_status", "batch_id", "status"),
-        # Finds unfinished work at startup. Partial, so it only holds pending and
-        # processing rows and stays small however many finished articles pile up.
+        # The job queue: workers claim the oldest pending (or abandoned processing)
+        # articles. Partial, so it only holds unfinished rows and stays small however
+        # many finished articles pile up.
         Index(
             "ix_articles_unfinished",
             "created_at",

@@ -2,7 +2,7 @@ from typing import Protocol
 from uuid import UUID
 
 from tech_edge.analysis.models import ArticleAnalysis
-from tech_edge.domain import Article, ArticleStatus, Batch, JobError
+from tech_edge.domain import Article, ArticleStatus, Batch, Claim, JobError
 from tech_edge.processing.extractor import ExtractedArticle
 
 
@@ -16,8 +16,15 @@ class ArticleNotRetryableError(Exception):
         self.status = status
 
 
+class LeaseLostError(Exception):
+    """The claim expired and the article may now belong to another worker.
+
+    The write was not applied. The worker should drop its result.
+    """
+
+
 class Repository(Protocol):
-    """Persistence for batches, articles and analyses.
+    """Persistence for batches, articles and analyses, and the job queue over articles.
 
     Every method that changes an article's status also brings its batch's stored
     status up to date in the same transaction.
@@ -43,22 +50,41 @@ class Repository(Protocol):
 
     async def get_analyses(self, article_ids: list[UUID]) -> dict[UUID, ArticleAnalysis]: ...
 
-    async def list_unfinished_article_ids(self) -> list[UUID]:
-        """Pending and processing articles across all batches, oldest first."""
+    # --- job queue ------------------------------------------------------------------
+
+    async def claim(self, limit: int, lease_seconds: float) -> list[Claim]:
+        """Lease up to ``limit`` articles, oldest first, and mark them processing.
+
+        Claimable: pending articles, and processing ones whose lease has expired
+        because their worker stopped. Each claim counts as an attempt. Concurrent
+        callers, in this process or others, never receive the same article.
+        """
         ...
 
-    async def start_attempt(self, article_id: UUID) -> Article:
-        """Mark the article processing and count a new attempt."""
+    async def extend_leases(self, claims: list[Claim], lease_seconds: float) -> set[UUID]:
+        """Push back the expiry of leases still held. Returns the ids of those that were."""
         ...
 
-    async def save_content(self, article_id: UUID, content: ExtractedArticle) -> None: ...
-
-    async def complete(self, article_id: UUID, analysis: ArticleAnalysis) -> None:
-        """Store the analysis (replacing any earlier one) and mark the article completed."""
+    async def release(self, claim: Claim) -> None:
+        """Hand an unfinished article back to the queue as pending (used at shutdown)."""
         ...
 
-    async def fail(self, article_id: UUID, error: JobError) -> None:
-        """Record the error and mark the article failed."""
+    async def save_content(self, claim: Claim, content: ExtractedArticle) -> None:
+        """Raises LeaseLostError if the claim is no longer held."""
+        ...
+
+    async def complete(self, claim: Claim, analysis: ArticleAnalysis) -> None:
+        """Store the analysis (replacing any earlier one) and mark the article completed.
+
+        Raises LeaseLostError if the claim is no longer held.
+        """
+        ...
+
+    async def fail(self, claim: Claim, error: JobError) -> None:
+        """Record the error and mark the article failed.
+
+        Raises LeaseLostError if the claim is no longer held.
+        """
         ...
 
     async def reset_for_retry(self, article_id: UUID) -> Article:

@@ -30,5 +30,5 @@ async def retry_article(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Article not found") from None
     except ArticleNotRetryableError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
-    processor.submit([article.id])
+    processor.wake()
     return article_detail_out(article, None)

@@ -47,6 +47,25 @@ class ResponseTooLargeError(FetchError):
     code = "response_too_large"
 
 
+class BlockedDestinationError(FetchError):
+    """The URL, a redirect, or a DNS answer points somewhere we must not connect to:
+    this machine, a private network, a cloud metadata service, or a disallowed port."""
+
+    code = "blocked_destination"
+
+
+class DnsNotFoundError(FetchError):
+    """The host name does not exist. Unlike a DNS timeout, retrying will not help."""
+
+    code = "dns_not_found"
+
+
+class ArticleTimeoutError(ProcessingError):
+    """The whole pipeline for one article, retries included, ran past its time limit."""
+
+    code = "article_timeout"
+
+
 class ExtractionError(ProcessingError):
     """The page was fetched but no readable article could be extracted."""
 
