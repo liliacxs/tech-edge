@@ -12,14 +12,12 @@ from tech_edge.domain import ArticleStatus, BatchStatus
 from tech_edge.processing.errors import BlockedDestinationError
 from tech_edge.processing.network_guard import DestinationPolicy
 
-MAX_URLS_PER_BATCH = 100
-
 # Only http and https schemes are accepted; anything else fails validation (422).
 ArticleUrl = Annotated[AnyUrl, UrlConstraints(allowed_schemes=["http", "https"], max_length=2083)]
 
 
 class BatchCreate(BaseModel):
-    urls: list[ArticleUrl] = Field(min_length=1, max_length=MAX_URLS_PER_BATCH)
+    urls: list[ArticleUrl] = Field(min_length=1, max_length=get_settings().max_urls_per_batch)
 
     @field_validator("urls")
     @classmethod

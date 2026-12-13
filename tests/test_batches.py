@@ -5,7 +5,9 @@ import httpx
 import pytest
 
 from tech_edge.analysis.models import ArticleAnalysis
+from tech_edge.api.auth import get_api_key
 from tech_edge.api.deps import get_processor, get_repository
+from tech_edge.config import get_settings
 from tech_edge.domain import Claim, JobError
 from tech_edge.main import app
 from tech_edge.storage.repository import Repository
@@ -34,6 +36,7 @@ async def client(
     repository: Repository, processor: RecordingProcessor
 ) -> AsyncIterator[httpx.AsyncClient]:
     app.dependency_overrides[get_repository] = lambda: repository
+    app.dependency_overrides[get_api_key] = lambda: None  # auth has its own tests
     app.dependency_overrides[get_processor] = lambda: processor
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -98,7 +101,11 @@ async def test_create_batch_persists_and_submits(
         {"urls": []},
         {"urls": ["not-a-url"]},
         {"urls": ["ftp://example.com/file"]},
-        {"urls": [f"https://example.com/{i}" for i in range(101)]},
+        {
+            "urls": [
+                f"https://example.com/{i}" for i in range(get_settings().max_urls_per_batch + 1)
+            ]
+        },
         # Server-side request forgery: internal destinations are refused up front.
         {"urls": ["http://localhost/admin"]},
         {"urls": ["http://127.0.0.1/"]},

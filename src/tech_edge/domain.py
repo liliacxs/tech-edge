@@ -90,6 +90,10 @@ def new_batch(urls: Sequence[str], now: datetime) -> tuple[Batch, list[Article]]
 
 
 def derive_batch_status(counts: Mapping[ArticleStatus, int]) -> BatchStatus:
+    """The batch's status based on its articles' statuses.
+    The input is a count per status, for example {COMPLETED: 3, FAILED: 1, PROCESSING: 2}
+    Note that an empty batch reports PENDING
+    """
     total = sum(counts.values())
     completed = counts.get(ArticleStatus.COMPLETED, 0)
     failed = counts.get(ArticleStatus.FAILED, 0)

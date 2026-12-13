@@ -7,6 +7,7 @@ from uuid import UUID, uuid7
 import httpx
 import pytest
 
+from tech_edge.api.auth import get_api_key
 from tech_edge.api.deps import get_processor, get_repository
 from tech_edge.main import app
 from tech_edge.storage.memory import InMemoryRepository
@@ -29,6 +30,7 @@ class BrokenRepository(InMemoryRepository):
 
 async def client_for(repository: InMemoryRepository) -> AsyncIterator[httpx.AsyncClient]:
     app.dependency_overrides[get_repository] = lambda: repository
+    app.dependency_overrides[get_api_key] = lambda: None  # auth has its own tests
     app.dependency_overrides[get_processor] = IdleProcessor
     # raise_app_exceptions=False: see the 500 response instead of the exception.
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)

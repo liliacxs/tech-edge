@@ -88,6 +88,7 @@ Every setting, external services included, comes from environment variables or `
 
 | Service | Settings |
 |---|---|
+| API access | `API_KEY`, `REQUIRE_API_KEY` |
 | PostgreSQL | `DATABASE_URL`, `DATABASE_POOL_SIZE` (Compose: `POSTGRES_*`) |
 | LLM provider | `ANALYSER`, `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_TIMEOUT_SECONDS` |
 | Websites fetched | `USER_AGENT`, timeouts, size limits, `ALLOWED_PORTS` |
@@ -175,17 +176,30 @@ Interactive docs are at `/docs` while the server runs.
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/v1/batches` | Submit 1 to 100 URLs. Returns `202` with a batch ID. |
+| `POST /api/v1/batches` | Submit 1 to `MAX_URLS_PER_BATCH` URLs (default 10). Returns `202` with a batch ID. |
 | `GET /api/v1/batches/{batch_id}` | Batch status and counts per article status. |
 | `GET /api/v1/batches/{batch_id}/articles` | Articles with status, analysis or error. Takes `limit`, `offset` and `status`. |
 | `POST /api/v1/articles/{article_id}/retry` | Requeue one failed article. Its record and attempt count are kept. Returns `409` if it has not failed. |
 | `GET /health` | `200` when the app and database are up, else `503`. |
 
+### Authentication
+
+When `API_KEY` is set, every `/api/v1` request must send it in the `X-API-Key` header. A missing or wrong key gets `401`. `/health` and `/docs` stay public; in `/docs`, use **Authorize** to enter the key.
+
+```sh
+curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8000/api/v1/batches/<batch_id>
+```
+
+- The key is compared in constant time (`secrets.compare_digest`), so response timing reveals nothing about it.
+- It must be at least 16 characters. Generate one with `openssl rand -hex 32`.
+- With `API_KEY` empty the check is off, for local development, and startup logs a warning. `REQUIRE_API_KEY=true` makes startup fail without a key instead, so a deployment can never be left open by a missing secret. Set it in production.
+- Code: `src/tech_edge/api/auth.py`, applied to the whole `/api/v1` router.
+
 IDs are UUIDs (version 7, so they sort by creation time). An unknown or malformed ID returns `404`.
 
 A batch is `completed_with_errors` when every article has finished, at least one failed and at least one succeeded.
 
-`POST /api/v1/batches` accepts 1 to 100 `http`/`https` URLs.
+`POST /api/v1/batches` accepts 1 to `MAX_URLS_PER_BATCH` (default 10) `http`/`https` URLs.
 
 ```json
 { "urls": ["https://techcrunch.com/example-article-1"] }
@@ -210,6 +224,7 @@ Every error, whatever its status, has the same shape. `code` is stable for progr
 
 | Status | `code` |
 |---|---|
+| 401 | `unauthorized` |
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
 | 409 | `conflict` |

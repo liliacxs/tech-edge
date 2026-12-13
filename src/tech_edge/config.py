@@ -1,8 +1,36 @@
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import make_url
+
+MIN_API_KEY_LENGTH = 16
+
+# libpq connection options that asyncpg.connect has no keyword argument for.
+LIBPQ_ONLY_PARAMS = ("channel_binding", "gssencmode", "target_session_attrs")
+
+
+def asyncpg_url(url: str) -> str:
+    """Rewrite a Postgres URL as hosting providers give it into one asyncpg accepts.
+
+    Providers hand out ``postgres://…?sslmode=require``. SQLAlchemy needs the
+    ``postgresql+asyncpg`` driver name, and asyncpg takes ``ssl`` rather than libpq's
+    ``sslmode`` (SQLAlchemy passes query parameters straight to asyncpg.connect).
+    libpq-only options asyncpg has no argument for, such as Neon's
+    ``channel_binding=require``, are dropped: asyncpg.connect would reject them.
+    """
+    parsed = make_url(url)
+    if parsed.drivername in ("postgres", "postgresql"):
+        parsed = parsed.set(drivername="postgresql+asyncpg")
+    parsed = parsed.difference_update_query(LIBPQ_ONLY_PARAMS)
+    sslmode = parsed.query.get("sslmode")
+    if sslmode is not None:
+        mode = sslmode[-1] if isinstance(sslmode, tuple) else sslmode
+        parsed = parsed.difference_update_query(["sslmode"])
+        if "ssl" not in parsed.query:
+            parsed = parsed.update_query_dict({"ssl": mode})
+    return parsed.render_as_string(hide_password=False)
 
 
 class Settings(BaseSettings):
@@ -33,7 +61,8 @@ class Settings(BaseSettings):
     retry_base_delay_seconds: float = Field(default=1.0, ge=0)
     retry_max_delay_seconds: float = Field(default=10.0, ge=0)
 
-    # Size limits.
+    # Size limits. URLs per batch is read once at startup, when the API schema is built.
+    max_urls_per_batch: int = Field(default=10, gt=0)
     max_response_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
     max_extracted_chars: int = Field(default=20_000, gt=0)
 
@@ -72,6 +101,26 @@ class Settings(BaseSettings):
 
     # How long shutdown waits for in-flight batches before cancelling them.
     shutdown_grace_seconds: float = Field(default=10.0, ge=0)
+
+    # API access. With API_KEY set, every /api/v1 request must send it in the X-API-Key
+    # header; without it the check is off (local development). REQUIRE_API_KEY=true
+    # refuses to start without a key, so a deployment cannot be left open by mistake.
+    api_key: SecretStr | None = None
+    require_api_key: bool = False
+
+    @field_validator("database_url")
+    @classmethod
+    def _asyncpg_database_url(cls, value: SecretStr | None) -> SecretStr | None:
+        return SecretStr(asyncpg_url(value.get_secret_value())) if value else None
+
+    @model_validator(mode="after")
+    def _check_api_key(self) -> Self:
+        if self.api_key is None:
+            if self.require_api_key:
+                raise ValueError("REQUIRE_API_KEY is true but API_KEY is not set")
+        elif len(self.api_key.get_secret_value()) < MIN_API_KEY_LENGTH:
+            raise ValueError(f"API_KEY must be at least {MIN_API_KEY_LENGTH} characters")
+        return self
 
 
 @lru_cache

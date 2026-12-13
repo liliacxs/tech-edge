@@ -1,0 +1,54 @@
+# Checks every push to main and every pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch supersedes a running check.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: tech_edge
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: tech_edge_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U tech_edge -d tech_edge_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      # The storage tests run against this database too, instead of being skipped.
+      TEST_DATABASE_URL: postgresql+asyncpg://tech_edge:ci@localhost:5432/tech_edge_test
+      # For `alembic check`, which compares the migrated database with tables.py.
+      DATABASE_URL: postgresql+asyncpg://tech_edge:ci@localhost:5432/tech_edge_test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked
+      - name: Lint
+        run: uv run ruff check . && uv run ruff format --check .
+      - name: Type check
+        run: uv run mypy src tests migrations
+      - name: Test
+        run: uv run pytest
+      - name: Migrations match the tables
+        run: uv run alembic check
+

@@ -49,6 +49,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     if settings.database_url is None:
         raise RuntimeError("DATABASE_URL is not set; see .env.example")
+    if settings.api_key is None:
+        logger.warning("API key check is off: set API_KEY to protect /api/v1")
     analyser = build_analyser(settings)  # fails fast on a misconfigured provider
     engine = create_engine(
         settings.database_url.get_secret_value(), pool_size=settings.database_pool_size
